@@ -1,5 +1,10 @@
 # AGENTS.md
 
+## 本地环境说明
+
+- 如果仓库根目录有 [AGENTS.local.md](AGENTS.local.md)，处理 Jetson 连接、环境检查或板上测试前先读取并遵循其中的本机操作要求。
+- 将机器地址、测试工作目录和操作约定记录在 `AGENTS.local.md`。该文件留在本地 Git 工作区。产品设计和验收要求按下文的 Spec 规则维护。
+
 ## 开发必须遵循 Spec
 
 - 开发前从 [0_goal.md](docs/spec/0_goal.md) 找到对应领域的 Spec。实现和验收必须严格遵循已达成共识的需求、接口和约束。
