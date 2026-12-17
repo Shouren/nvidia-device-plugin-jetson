@@ -31,6 +31,7 @@ type Manager struct {
 	mu                  sync.Mutex
 	leases              map[string]Lease
 	trigger             chan struct{}
+	slotWatcher         *slotWatcher
 	verifiedMPSPlatform bool
 }
 
@@ -171,6 +172,7 @@ func (m *Manager) allocate(ctx context.Context, batch Batch) ([]Lease, error) {
 		lease.ServerPID = pid
 		lease.ServerBirth = serverBirth(pid)
 		lease.Status = "reserved"
+		m.watchSlots(lease)
 		created[i] = lease
 	}
 	for _, lease := range created {
@@ -292,24 +294,16 @@ func (m *Manager) reconcile(ctx context.Context, evidence Evidence) {
 		if lease.Status != "reserved" {
 			continue
 		}
-		if lease.Binding == nil {
-			binding, err := evidence.Binding(ctx, lease)
-			if err != nil || binding == nil {
-				continue
-			}
-			lease.Binding = binding
-			m.leases[generation] = lease
-			if err := storeJSON(m.journal(), m.leases); err != nil {
-				log.Printf("persist lease binding %s: %v", generation, err)
-				continue
-			}
+		lease, ok := m.bind(ctx, evidence, lease)
+		if !ok {
+			continue
 		}
 		if !tookSnapshot {
 			observed = confirmationTime()
 			clientBirths = snapshotClientBirths("/proc")
 			tookSnapshot = true
 		}
-		m.refreshConfirmations(ctx, lease, observed, clientBirths)
+		m.refreshLeaseClients(ctx, evidence, lease, observed, clientBirths)
 		ended, err := evidence.Ended(ctx, lease)
 		if err != nil || !ended {
 			continue
@@ -325,5 +319,47 @@ func (m *Manager) reconcile(ctx context.Context, evidence Evidence) {
 		if err := m.remove(lease); err != nil {
 			log.Printf("clean up lease %s: %v", generation, err)
 		}
+	}
+}
+
+func (m *Manager) bind(ctx context.Context, evidence Evidence, lease Lease) (Lease, bool) {
+	if lease.Binding != nil {
+		return lease, true
+	}
+	binding, err := evidence.Binding(ctx, lease)
+	if err != nil || binding == nil {
+		return lease, false
+	}
+	lease.Binding = binding
+	m.leases[lease.Generation] = lease
+	if err := storeJSON(m.journal(), m.leases); err != nil {
+		log.Printf("persist lease binding %s: %v", lease.Generation, err)
+		return lease, false
+	}
+	return lease, true
+}
+
+func (m *Manager) watchSlots(lease Lease) {
+	if m.slotWatcher != nil {
+		if err := m.slotWatcher.watch(lease); err != nil {
+			log.Printf("watch process slot notifications for %s: %v", lease.Generation, err)
+		}
+	}
+}
+
+func (m *Manager) reconcileNotified(ctx context.Context, evidence Evidence, generations map[string]bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for generation := range generations {
+		lease, ok := m.leases[generation]
+		if !ok || lease.Status != "reserved" {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(ctx, slotQueryTimeout)
+		if lease, ok := m.bind(ctx, evidence, lease); ok {
+			now := confirmationTime()
+			m.refreshLeaseClients(ctx, evidence, lease, now, snapshotClientBirths(procRoot))
+		}
+		cancel()
 	}
 }

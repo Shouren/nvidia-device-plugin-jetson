@@ -39,3 +39,15 @@ static_assert(offsetof(ConfirmedLedger, boot_id) == 4112);
 static_assert(offsetof(ConfirmedLedger, time_namespace) == 4128);
 static_assert(offsetof(ConfirmedLedger, observations) == 4136);
 static_assert(sizeof(ConfirmedLedger) == 4648);
+
+
+// v3 tracks which process slots can be considered for zero-balance reaping.
+constexpr uint8_t slot_reap_safe = 1;
+constexpr uint8_t slot_backing_pending = 2;
+struct ReclaimableLedger {
+    ConfirmedLedger confirmed;
+    uint8_t reap_safe[64];
+};
+
+static_assert(offsetof(ReclaimableLedger, reap_safe) == 4648);
+static_assert(sizeof(ReclaimableLedger) == 4712);

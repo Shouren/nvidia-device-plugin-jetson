@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 )
 
 func verifiedMPSPlatform() bool {
@@ -57,7 +58,26 @@ func snapshotClientBirths(procRoot string) map[int]uint64 {
 	return births
 }
 
-func (m *Manager) refreshConfirmations(ctx context.Context, lease Lease, observed uint64, births map[int]uint64) {
+const slotQueryTimeout = time.Second
+
+func (m *Manager) refreshLeaseClients(ctx context.Context, evidence Evidence, lease Lease, observed uint64, births map[int]uint64) {
+	scopeEvidence, _ := evidence.(processScopeEvidence)
+	var scope processScope
+	var live map[[2]uint64]bool
+	var candidates []slotCandidate
+	var info os.FileInfo
+	if scopeEvidence != nil {
+		candidates, info, _ = snapshotUnmapped(lease)
+		if len(candidates) > 0 {
+			var err error
+			scope, err = scopeEvidence.processScope(ctx, lease, info)
+			if err == nil {
+				live, _ = liveScopedProcesses(procRoot, scope)
+			}
+		}
+	}
+	// Check client detachment after taking the process census. A worker
+	// can attach and exit between an earlier query and the census.
 	before := serverBirth(lease.ServerPID)
 	clients, err := m.mps.Clients(ctx, lease)
 	if err != nil || ctx.Err() != nil {
@@ -74,6 +94,25 @@ func (m *Manager) refreshConfirmations(ctx context.Context, lease Lease, observe
 	if err := m.updateClients(lease, clients, observed, births); err != nil {
 		log.Printf("update MPS confirmation for %s: %v", lease.Generation, err)
 		m.revokeConfirmations(lease)
+		return
+	}
+	if len(candidates) == 0 || live == nil || before == 0 || before != lease.ServerBirth {
+		return
+	}
+	for _, pid := range clients {
+		key, ok := clientIdentity(procRoot, pid, births[pid], info)
+		if !ok {
+			return // A client with unknown identity could still own a candidate slot.
+		}
+		live[key] = true
+	}
+	count, err := reclaimSlots(lease, info, scope, candidates, live, func() bool {
+		return ctx.Err() == nil && serverBirth(lease.ServerPID) == before
+	})
+	if err != nil {
+		log.Printf("reclaim process slots for %s: %v", lease.Generation, err)
+	} else if count > 0 {
+		log.Printf("reclaimed %d process slots for %s", count, lease.Generation)
 	}
 }
 

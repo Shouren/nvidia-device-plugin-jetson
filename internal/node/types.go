@@ -54,18 +54,21 @@ type MPS interface {
 }
 
 const (
-	ledgerRecords                  = 64
-	ledgerHeaderBytes              = 16
-	ledgerRecordBytes              = 64
-	legacyLedgerVersion            = 1
-	ledgerVersion                  = 2
-	legacyLedgerBytes              = ledgerHeaderBytes + ledgerRecords*ledgerRecordBytes
-	confirmationBootOffset         = legacyLedgerBytes
-	confirmationNSOffset           = confirmationBootOffset + 16
-	confirmationTimesOffset        = confirmationNSOffset + 8
-	ledgerBytes                    = confirmationTimesOffset + ledgerRecords*8
-	confirmationLifetime           = 35 * time.Second
-	bytesPerMiB             uint64 = 1 << 20
+	ledgerRecords                    = 64
+	ledgerHeaderBytes                = 16
+	ledgerRecordBytes                = 64
+	legacyLedgerVersion              = 1
+	confirmationLedgerVersion        = 2
+	ledgerVersion                    = 3
+	legacyLedgerBytes                = ledgerHeaderBytes + ledgerRecords*ledgerRecordBytes
+	confirmationBootOffset           = legacyLedgerBytes
+	confirmationNSOffset             = confirmationBootOffset + 16
+	confirmationTimesOffset          = confirmationNSOffset + 8
+	confirmationLedgerBytes          = confirmationTimesOffset + ledgerRecords*8
+	ledgerBytes                      = confirmationLedgerBytes + ledgerRecords
+	slotReapSafe                     = 1
+	confirmationLifetime             = 35 * time.Second
+	bytesPerMiB               uint64 = 1 << 20
 )
 
 func (l Lease) Ledger() string { return filepath.Join(l.Directory, "ledger") }

@@ -1,6 +1,8 @@
 #include <cuda.h>
 #include "ledger.hpp"
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -8,6 +10,8 @@
 #include <cstring>
 #include <limits>
 #include <pthread.h>
+#include <chrono>
+#include <thread>
 #include <time.h>
 #include <unordered_set>
 #include <dlfcn.h>
@@ -62,23 +66,63 @@ uint64_t monotonic() {
     return uint64_t(now.tv_sec) * 1000000000 + uint64_t(now.tv_nsec);
 }
 
+const char* ledger_path() {
+    return std::getenv("JETSON_CUDA_QUOTA_FILE");
+}
+
+void notify_node() {
+    const char* path = ledger_path();
+    if (!path || !*path) return;
+    int fd = open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return;
+    // Updating both timestamps produces IN_ATTRIB. Ledger writes instead
+    // produce IN_MODIFY, which the node ignores to avoid waking itself.
+    const timespec timestamps[2]{{0, UTIME_NOW}, {0, UTIME_NOW}};
+    futimens(fd, timestamps);
+    close(fd);
+}
+
+std::atomic<pid_t> notify_pid{};
+
+void notify_on_exit() {
+    if (getpid() == notify_pid.load(std::memory_order_relaxed)) notify_node();
+}
+
+void register_exit_notification(pid_t pid) {
+    // On fork the child inherits the callback. Only a child that registers a
+    // slot changes notify_pid to its own PID.
+    static const bool registered = std::atexit(notify_on_exit) == 0;
+    if (registered) notify_pid.store(pid, std::memory_order_relaxed);
+}
+
+using AdmissionClock = std::chrono::steady_clock;
+using AdmissionDeadline = AdmissionClock::time_point;
+constexpr auto registration_budget = std::chrono::seconds(2);
+constexpr auto lock_retry_interval = std::chrono::milliseconds(10);
+
+void wait_for_ledger(AdmissionDeadline deadline) {
+    std::this_thread::sleep_until(std::min(deadline, AdmissionClock::now() + lock_retry_interval));
+}
+
 class SharedLedger {
 public:
-    SharedLedger() {
-        const char* path = std::getenv("JETSON_CUDA_QUOTA_FILE");
+    explicit SharedLedger(const AdmissionDeadline* deadline = nullptr) {
+        const char* path = ledger_path();
         if (!path || !*path) return;
         fd = open(path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) return;
-        int locked;
-        do { locked = flock(fd, LOCK_EX); } while (locked < 0 && errno == EINTR);
+        if (!lock(deadline)) return;
         struct stat info{};
-        if (locked || fstat(fd, &info) || !S_ISREG(info.st_mode) ||
-            (info.st_size != sizeof(Ledger) && info.st_size != sizeof(ConfirmedLedger))) return;
+        if (fstat(fd, &info) || !S_ISREG(info.st_mode) ||
+            (info.st_size != sizeof(Ledger) && info.st_size != sizeof(ConfirmedLedger) &&
+             info.st_size != sizeof(ReclaimableLedger))) return;
         mapped_size = info.st_size;
         void* mapping = mmap(nullptr, mapped_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (mapping == MAP_FAILED) return;
         data = static_cast<Ledger*>(mapping);
-        uint64_t version = mapped_size == sizeof(ConfirmedLedger) ? 2 : 1;
+        uint64_t version = 1;
+        if (mapped_size == sizeof(ConfirmedLedger)) version = 2;
+        if (mapped_size == sizeof(ReclaimableLedger)) version = 3;
         if (data->version != version || !data->limit) {
             munmap(data, mapped_size);
             data = nullptr;
@@ -94,12 +138,29 @@ public:
     Ledger* data{};
 
     ConfirmedLedger* confirmations() const {
-        if (data && mapped_size == sizeof(ConfirmedLedger))
+        if (data && mapped_size >= sizeof(ConfirmedLedger))
             return reinterpret_cast<ConfirmedLedger*>(data);
         return nullptr;
     }
 
+    uint8_t* reap_flag(const ProcessUsage& owner) const {
+        if (!data || mapped_size != sizeof(ReclaimableLedger)) return nullptr;
+        auto* state = reinterpret_cast<ReclaimableLedger*>(data);
+        return &state->reap_safe[&owner - data->processes];
+    }
+
 private:
+    bool lock(const AdmissionDeadline* deadline) const {
+        while (!deadline || AdmissionClock::now() < *deadline) {
+            if (flock(fd, LOCK_EX | (deadline ? LOCK_NB : 0)) == 0)
+                return !deadline || AdmissionClock::now() < *deadline;
+            if (errno == EINTR) continue;
+            if (!deadline || errno != EWOULDBLOCK) return false;
+            wait_for_ledger(*deadline);
+        }
+        return false;
+    }
+
     size_t mapped_size{};
     int fd{-1};
 };
@@ -124,8 +185,9 @@ void* heartbeat(void*) {
     }
 }
 
-enum class Change { reserve, commit, rollback, release };
-enum class AllocationPath { ordinary, managed, known_overlap, unknown_overlap };
+enum class Change { reserve, commit, rollback, release, backing };
+enum class Backing { unchanged, attempt, preserved, rejected };
+enum class AllocationPath { ordinary, managed, known_overlap, unknown_overlap, pool };
 
 constexpr uint64_t confirmation_lifetime = 35ULL * 1000000000;
 
@@ -198,15 +260,21 @@ bool client_limit_overridden() {
 }
 
 CUresult update(size_t bytes, bool managed, Change change, MPSConfirmation confirmation = {},
-                bool invalidate_sample = false) {
-    SharedLedger shared;
-    if (!shared.data) return CUDA_ERROR_NOT_INITIALIZED;
+                bool invalidate_sample = false, Backing backing = Backing::unchanged,
+                const AdmissionDeadline* deadline = nullptr, bool* full = nullptr) {
+    if (full) *full = false;
+    SharedLedger shared(deadline);
+    if (!shared.data || (deadline && AdmissionClock::now() >= *deadline)) return CUDA_ERROR_NOT_INITIALIZED;
+    const bool tracks_backing = shared.reap_flag(shared.data->processes[0]) != nullptr;
+    const bool begins_backing = backing == Backing::attempt;
+    const bool may_register = change == Change::reserve || (change == Change::backing && begins_backing);
+    if (change == Change::backing && !tracks_backing && begins_backing) return CUDA_SUCCESS;
     auto& ledger = *shared.data;
     const auto pid = uint64_t(getpid());
     const auto birth = birth_time();
-    if (!birth) return CUDA_ERROR_NOT_INITIALIZED;
+    if (!birth || (deadline && AdmissionClock::now() >= *deadline)) return CUDA_ERROR_NOT_INITIALIZED;
     auto* owner = process(ledger, pid, birth);
-    if (!owner && change == Change::reserve) {
+    if (!owner && may_register) {
         for (auto& slot : ledger.processes) {
             if (slot.pid) continue;
             slot = {};
@@ -215,17 +283,26 @@ CUresult update(size_t bytes, bool managed, Change change, MPSConfirmation confi
             slot.pid = pid;
             slot.birth = birth;
             slot.heartbeat = monotonic();
+            if (auto* flag = shared.reap_flag(slot)) *flag = 0;
             pthread_t thread;
             if (pthread_create(&thread, nullptr, heartbeat, nullptr)) {
                 slot = {};
                 return CUDA_ERROR_NOT_INITIALIZED;
             }
             pthread_detach(thread);
+            if (auto* flag = shared.reap_flag(slot)) {
+                *flag = slot_reap_safe;
+                register_exit_notification(pid);
+            }
             owner = &slot;
             break;
         }
     }
-    if (!owner) return CUDA_ERROR_NOT_INITIALIZED;
+    if (!owner) {
+        if (change == Change::backing && !tracks_backing) return CUDA_SUCCESS;
+        if (full) *full = may_register && tracks_backing;
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
     switch (change) {
     case Change::reserve: {
         unsigned owners = 0;
@@ -269,8 +346,61 @@ CUresult update(size_t bytes, bool managed, Change change, MPSConfirmation confi
         owner->committed -= bytes;
         if (managed) owner->managed -= bytes;
         break;
+    case Change::backing:
+        if (backing == Backing::preserved) owner->calibration = 0;
+        break;
+    }
+    if (auto* flag = shared.reap_flag(*owner)) {
+        switch (backing) {
+        case Backing::attempt:
+            // Backing operations are serialized within the process. An
+            // existing pending bit therefore belongs to an unsettled call.
+            if (*flag & slot_backing_pending) *flag &= ~slot_reap_safe;
+            *flag |= slot_backing_pending;
+            break;
+        case Backing::rejected:
+            *flag &= ~slot_backing_pending;
+            break;
+        case Backing::preserved:
+            *flag &= ~(slot_backing_pending | slot_reap_safe);
+            break;
+        case Backing::unchanged:
+            break;
+        }
     }
     return CUDA_SUCCESS;
+}
+
+CUresult admit(size_t bytes, bool managed, Change change, MPSConfirmation confirmation,
+               Backing backing, AdmissionDeadline deadline) {
+    auto next_signal = AdmissionClock::now();
+    while (AdmissionClock::now() < deadline) {
+        bool full = false;
+        auto result = update(bytes, managed, change, confirmation, false, backing, &deadline, &full);
+        if (!full) return result;
+        const auto now = AdmissionClock::now();
+        if (now >= deadline) break;
+        if (now >= next_signal) {
+            notify_node();
+            next_signal = now + std::chrono::milliseconds(100);
+        }
+        // The update has released the file lock, allowing node reconciliation.
+        wait_for_ledger(deadline);
+    }
+    return CUDA_ERROR_NOT_INITIALIZED;
+}
+
+Backing failed_backing(CUresult result) {
+    switch (result) {
+    case CUDA_ERROR_INVALID_VALUE:
+    case CUDA_ERROR_INVALID_HANDLE:
+    case CUDA_ERROR_INVALID_CONTEXT:
+    case CUDA_ERROR_NOT_INITIALIZED:
+    case CUDA_ERROR_NOT_SUPPORTED:
+        return Backing::rejected;
+    default:
+        return Backing::preserved;
+    }
 }
 
 struct Record {
@@ -291,7 +421,7 @@ struct Mapping {
     size_t bytes{};
     CUmemGenericAllocationHandle handle{};
 };
-std::mutex local;
+std::timed_mutex local;
 std::array<Record, 4096> pointers{};
 std::array<Record, 4096> handles{};
 std::array<Mapping, 4096> mappings{};
@@ -304,13 +434,6 @@ MPSConfirmation sampled_confirmation{};
 std::unordered_set<CUfunction> known_kernels;
 bool pending_kernel_refresh = false;
 bool shared_backing = false;
-
-void invalidate_shared_backing() {
-    shared_backing = true;
-    SharedLedger shared;
-    auto* owner = shared.data ? process(*shared.data, getpid(), birth_time()) : nullptr;
-    if (owner) owner->calibration = 0;
-}
 
 CUcontext current_context() {
     static auto current = driver_symbol<decltype(&cuCtxGetCurrent)>("cuCtxGetCurrent");
@@ -330,18 +453,18 @@ bool current_integrated_device() {
            attribute(&integrated, CU_DEVICE_ATTRIBUTE_INTEGRATED, device) == CUDA_SUCCESS && integrated == 1;
 }
 
-void clear_calibration(uint64_t pid, uint64_t birth) {
+void clear_calibration(uint64_t pid, uint64_t birth, const AdmissionDeadline* deadline) {
     sampled_confirmation = {};
-    SharedLedger shared;
+    SharedLedger shared(deadline);
     auto* owner = shared.data ? process(*shared.data, pid, birth) : nullptr;
     if (owner) owner->calibration = 0;
 }
 
-MPSConfirmation sample(bool force = false) {
+MPSConfirmation sample(bool force = false, const AdmissionDeadline* deadline = nullptr) {
     const auto pid = uint64_t(getpid());
     const auto birth = birth_time();
     if (client_limit_overridden()) {
-        clear_calibration(pid, birth);
+        clear_calibration(pid, birth, deadline);
         return {};
     }
 
@@ -352,13 +475,13 @@ MPSConfirmation sample(bool force = false) {
         return {};
     }
     if (!context) {
-        if (sampled_confirmation.observed) clear_calibration(pid, birth);
+        if (sampled_confirmation.observed) clear_calibration(pid, birth, deadline);
         return {};
     }
     uint64_t limit, host_pid, committed, managed, observed;
     const auto domain = clock_domain();
     {
-        SharedLedger shared;
+        SharedLedger shared(deadline);
         auto* owner = shared.data ? process(*shared.data, pid, birth) : nullptr;
         if (!owner || owner->pending) return {};
         observed = confirmation_valid(shared, *owner, confirmation_time(), domain);
@@ -376,12 +499,12 @@ MPSConfirmation sample(bool force = false) {
     size_t free_bytes{}, total_bytes{};
     if (!current_integrated_device() || !query || query(&free_bytes, &total_bytes) != CUDA_SUCCESS ||
         free_bytes > limit || free_bytes > total_bytes || committed < managed || client_limit_overridden()) {
-        clear_calibration(pid, birth);
+        clear_calibration(pid, birth, deadline);
         return {};
     }
     const auto used = limit - free_bytes;
     const auto overlap = committed - managed;
-    SharedLedger shared;
+    SharedLedger shared(deadline);
     auto* owner = shared.data ? process(*shared.data, pid, birth) : nullptr;
     if (!owner || owner->mps_host_pid != host_pid || owner->pending ||
         confirmation_valid(shared, *owner, confirmation_time(), domain) != observed ||
@@ -402,16 +525,20 @@ template<class Records, class Call, class Key>
 CUresult tracked_allocate(Records& records, size_t bytes, Call call, Key get_key,
                           AllocationPath path = AllocationPath::unknown_overlap) {
     if (in_native || !bytes) return call();
-    std::lock_guard<std::mutex> guard(local);
+    const auto deadline = AdmissionClock::now() + registration_budget;
+    std::unique_lock<std::timed_mutex> guard(local, std::defer_lock);
+    if (!guard.try_lock_until(deadline)) return CUDA_ERROR_NOT_INITIALIZED;
     Record* empty = nullptr;
     for (auto& record : records) if (!record.bytes) { empty = &record; break; }
     if (!empty) return CUDA_ERROR_OUT_OF_MEMORY;
     Forward forward;
-    const auto confirmation = sample();
+    const auto confirmation = sample(false, &deadline);
     const bool managed = path == AllocationPath::managed;
     const bool unknown = path == AllocationPath::unknown_overlap;
-    auto rc = update(bytes, managed, Change::reserve,
-                     path == AllocationPath::ordinary ? confirmation : MPSConfirmation{});
+    const bool pool = path == AllocationPath::pool;
+    auto rc = admit(bytes, managed, Change::reserve,
+                    path == AllocationPath::ordinary ? confirmation : MPSConfirmation{},
+                    pool ? Backing::attempt : Backing::unchanged, deadline);
     if (rc != CUDA_SUCCESS) return rc;
     rc = call();
     if (rc == CUDA_SUCCESS) {
@@ -420,13 +547,31 @@ CUresult tracked_allocate(Records& records, size_t bytes, Call call, Key get_key
         empty->unknown_overlap = unknown;
         if (unknown) ++unknown_overlap_allocations;
         empty->context = current_context();
-        auto accounted = update(bytes, managed, Change::commit, {}, unknown);
+        auto accounted = update(bytes, managed, Change::commit, {}, unknown,
+                                pool ? Backing::preserved : Backing::unchanged);
         if (accounted != CUDA_SUCCESS) return accounted;
         sample();
     } else {
-        update(bytes, managed, Change::rollback);
+        update(bytes, managed, Change::rollback, {}, false,
+               pool ? failed_backing(rc) : Backing::unchanged);
     }
     return rc;
+}
+
+template<class Call>
+CUresult tracked_shared_backing(Call call) {
+    if (in_native) return call();
+    const auto deadline = AdmissionClock::now() + registration_budget;
+    std::unique_lock<std::timed_mutex> guard(local, std::defer_lock);
+    if (!guard.try_lock_until(deadline)) return CUDA_ERROR_NOT_INITIALIZED;
+    Forward forward;
+    auto rc = admit(0, false, Change::backing, {}, Backing::attempt, deadline);
+    if (rc != CUDA_SUCCESS) return rc;
+    rc = call();
+    const auto result = rc == CUDA_SUCCESS ? Backing::preserved : failed_backing(rc);
+    if (result == Backing::preserved) shared_backing = true;
+    const auto accounted = update(0, false, Change::backing, {}, false, result);
+    return rc == CUDA_SUCCESS ? accounted : rc;
 }
 
 void refund(Record& record) {
@@ -444,7 +589,7 @@ Record* find_record(Records& records, uint64_t key) {
 template<class Call>
 CUresult async_free(CUdeviceptr ptr, CUstream stream, bool per_thread, Call call) {
     if (in_native) return call();
-    std::lock_guard<std::mutex> guard(local);
+    std::lock_guard<std::timed_mutex> guard(local);
     Forward forward;
     auto rc = call();
     if (rc == CUDA_SUCCESS) if (auto* r = find_record(pointers, ptr)) {
@@ -461,13 +606,13 @@ CUresult sync(CUstream stream, bool context, bool per_thread, Call call) {
     if (in_native) return call();
     uint64_t through;
     {
-        std::lock_guard<std::mutex> guard(local);
+        std::lock_guard<std::timed_mutex> guard(local);
         through = seq;
     }
     Forward forward;
     auto rc = call();
     if (rc != CUDA_SUCCESS) return rc;
-    std::lock_guard<std::mutex> guard(local);
+    std::lock_guard<std::timed_mutex> guard(local);
     const auto synchronized_context = current_context();
     for (auto& r : pointers) {
         bool matches_stream = r.pending_stream == stream && r.per_thread == per_thread &&
@@ -495,7 +640,7 @@ extern "C" CUresult CUDAAPI cuMemAllocManaged(CUdeviceptr* ptr, size_t bytes, un
 extern "C" CUresult CUDAAPI cuMemFree_v2(CUdeviceptr ptr) {
     LOAD(cuMemFree_v2);
     if (in_native) return native(ptr);
-    std::lock_guard<std::mutex> guard(local);
+    std::lock_guard<std::timed_mutex> guard(local);
     Forward forward;
     auto rc = native(ptr);
     if (rc == CUDA_SUCCESS) {
@@ -507,14 +652,14 @@ extern "C" CUresult CUDAAPI cuMemFree_v2(CUdeviceptr ptr) {
 #define WRAP_ASYNC_ALLOC(name) \
 extern "C" CUresult CUDAAPI name(CUdeviceptr* ptr, size_t bytes, CUstream s) { \
     LOAD(name); \
-    return tracked_allocate(pointers, bytes, [&]{ return native(ptr, bytes, s); }, [&]{ return *ptr; }, AllocationPath::known_overlap); \
+    return tracked_allocate(pointers, bytes, [&]{ return native(ptr, bytes, s); }, [&]{ return *ptr; }, AllocationPath::pool); \
 }
 WRAP_ASYNC_ALLOC(cuMemAllocAsync)
 WRAP_ASYNC_ALLOC(cuMemAllocAsync_ptsz)
 #define WRAP_POOL_ALLOC(name) \
 extern "C" CUresult CUDAAPI name(CUdeviceptr* ptr, size_t bytes, CUmemoryPool pool, CUstream s) { \
     LOAD(name); \
-    return tracked_allocate(pointers, bytes, [&]{ return native(ptr, bytes, pool, s); }, [&]{ return *ptr; }, AllocationPath::known_overlap); \
+    return tracked_allocate(pointers, bytes, [&]{ return native(ptr, bytes, pool, s); }, [&]{ return *ptr; }, AllocationPath::pool); \
 }
 WRAP_POOL_ALLOC(cuMemAllocFromPoolAsync)
 WRAP_POOL_ALLOC(cuMemAllocFromPoolAsync_ptsz)
@@ -553,7 +698,7 @@ extern "C" CUresult CUDAAPI cuMemMap(CUdeviceptr p, size_t bytes, size_t offset,
                                      CUmemGenericAllocationHandle h, unsigned long long flags) {
     LOAD(cuMemMap);
     if (in_native) return native(p, bytes, offset, h, flags);
-    std::lock_guard<std::mutex> guard(local);
+    std::lock_guard<std::timed_mutex> guard(local);
     auto* record = find_record(handles, h);
     Mapping* empty = nullptr;
     if (record) {
@@ -571,7 +716,7 @@ extern "C" CUresult CUDAAPI cuMemMap(CUdeviceptr p, size_t bytes, size_t offset,
 extern "C" CUresult CUDAAPI cuMemUnmap(CUdeviceptr p, size_t bytes) {
     LOAD(cuMemUnmap);
     if (in_native) return native(p, bytes);
-    std::lock_guard<std::mutex> guard(local);
+    std::lock_guard<std::timed_mutex> guard(local);
     Forward forward;
     auto rc = native(p, bytes);
     if (!rc) for (auto& m : mappings) if (m.bytes == bytes && m.address == p) {
@@ -586,7 +731,7 @@ extern "C" CUresult CUDAAPI cuMemUnmap(CUdeviceptr p, size_t bytes) {
 extern "C" CUresult CUDAAPI cuMemRelease(CUmemGenericAllocationHandle h) {
     LOAD(cuMemRelease);
     if (in_native) return native(h);
-    std::lock_guard<std::mutex> guard(local);
+    std::lock_guard<std::timed_mutex> guard(local);
     Forward forward;
     auto rc = native(h);
     if (!rc) if (auto* r = find_record(handles, h)) {
@@ -599,7 +744,7 @@ extern "C" CUresult CUDAAPI cuMemRelease(CUmemGenericAllocationHandle h) {
 extern "C" CUresult CUDAAPI cuMemPoolTrimTo(CUmemoryPool pool, size_t bytes) {
     LOAD(cuMemPoolTrimTo);
     if (in_native) return native(pool, bytes);
-    std::lock_guard<std::mutex> guard(local);
+    std::lock_guard<std::timed_mutex> guard(local);
     Forward forward;
     auto rc = native(pool, bytes);
     if (rc == CUDA_SUCCESS) sample(true);
@@ -609,7 +754,7 @@ extern "C" CUresult CUDAAPI cuMemPoolTrimTo(CUmemoryPool pool, size_t bytes) {
 extern "C" CUresult CUDAAPI cuCtxSetLimit(CUlimit limit, size_t bytes) {
     LOAD(cuCtxSetLimit);
     if (in_native) return native(limit, bytes);
-    std::lock_guard<std::mutex> guard(local);
+    std::lock_guard<std::timed_mutex> guard(local);
     Forward forward;
     auto rc = native(limit, bytes);
     if (rc == CUDA_SUCCESS) sample(true);
@@ -619,23 +764,13 @@ extern "C" CUresult CUDAAPI cuCtxSetLimit(CUlimit limit, size_t bytes) {
 extern "C" CUresult CUDAAPI cuMemExportToShareableHandle(void* fd, CUmemGenericAllocationHandle handle,
                                                          CUmemAllocationHandleType kind, unsigned long long flags) {
     LOAD(cuMemExportToShareableHandle);
-    if (in_native) return native(fd, handle, kind, flags);
-    std::lock_guard<std::mutex> guard(local);
-    Forward forward;
-    auto rc = native(fd, handle, kind, flags);
-    if (rc == CUDA_SUCCESS) invalidate_shared_backing();
-    return rc;
+    return tracked_shared_backing([&]{ return native(fd, handle, kind, flags); });
 }
 
 extern "C" CUresult CUDAAPI cuMemImportFromShareableHandle(CUmemGenericAllocationHandle* handle, void* fd,
                                                            CUmemAllocationHandleType kind) {
     LOAD(cuMemImportFromShareableHandle);
-    if (in_native) return native(handle, fd, kind);
-    std::lock_guard<std::mutex> guard(local);
-    Forward forward;
-    auto rc = native(handle, fd, kind);
-    if (rc == CUDA_SUCCESS) invalidate_shared_backing();
-    return rc;
+    return tracked_shared_backing([&]{ return native(handle, fd, kind); });
 }
 
 extern "C" CUresult CUDAAPI cuLaunchKernel_ptsz(CUfunction, unsigned, unsigned, unsigned,
@@ -648,7 +783,7 @@ extern "C" CUresult CUDAAPI name(CUfunction f, unsigned gx, unsigned gy, unsigne
                                   CUstream stream, void** params, void** extra) { \
     LOAD(name); \
     if (in_native) return native(f, gx, gy, gz, bx, by, bz, sm, stream, params, extra); \
-    std::lock_guard<std::mutex> guard(local); \
+    std::lock_guard<std::timed_mutex> guard(local); \
     Forward forward; \
     auto rc = native(f, gx, gy, gz, bx, by, bz, sm, stream, params, extra); \
     if (rc == CUDA_SUCCESS && known_kernels.insert(f).second) pending_kernel_refresh = true; \

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -48,6 +49,23 @@ func ListenUnix(path string, mode os.FileMode) (net.Listener, error) {
 }
 
 func (m *Manager) Serve(ctx context.Context, listener net.Listener, evidence Evidence) error {
+	watcher, err := newSlotWatcher()
+	if err != nil {
+		log.Printf("start process slot notifications: %v", err)
+	}
+	var wake <-chan struct{}
+	if watcher != nil {
+		defer watcher.close()
+		m.mu.Lock()
+		m.slotWatcher = watcher
+		wake = watcher.wake
+		for _, lease := range m.leases {
+			if lease.Status == "reserved" {
+				m.watchSlots(lease)
+			}
+		}
+		m.mu.Unlock()
+	}
 	go func() {
 		ticker := time.NewTicker(20 * time.Second)
 		defer ticker.Stop()
@@ -55,10 +73,19 @@ func (m *Manager) Serve(ctx context.Context, listener net.Listener, evidence Evi
 			select {
 			case <-ctx.Done():
 				return
+			case <-wake:
+				// Let normal exits leave /proc and merge bursts of notifications.
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(25 * time.Millisecond):
+				}
+				m.reconcileNotified(ctx, evidence, watcher.take())
 			case <-ticker.C:
+				m.reconcile(ctx, evidence)
 			case <-m.trigger:
+				m.reconcile(ctx, evidence)
 			}
-			m.reconcile(ctx, evidence)
 		}
 	}()
 

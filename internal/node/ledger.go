@@ -24,7 +24,7 @@ func clientIdentity(procRoot string, pid int, birth uint64, ledger os.FileInfo) 
 	if birth == 0 || err != nil || key[1] != birth {
 		return [2]uint64{}, false
 	}
-	mount, err := os.Stat(filepath.Join(proc, "root/run/jetson-gpumem/ledger"))
+	mount, err := os.Stat(filepath.Join(proc, containerLedger))
 	if err != nil || !os.SameFile(ledger, mount) {
 		return [2]uint64{}, false
 	}
@@ -59,7 +59,7 @@ func (m *Manager) updateClients(lease Lease, clients []int, observed uint64, bir
 		return err
 	}
 	// File.Close releases the lock.
-	modern := len(data) == ledgerBytes
+	modern := len(data) >= confirmationLedgerBytes
 	if modern {
 		bootID, namespace := confirmationClockDomain()
 		if namespace == 0 || !bytes.Equal(data[confirmationBootOffset:confirmationNSOffset], bootID[:]) ||
@@ -77,6 +77,7 @@ func (m *Manager) updateClients(lease Lease, clients []int, observed uint64, bir
 	}
 	for pos := ledgerHeaderBytes; pos < legacyLedgerBytes; pos += ledgerRecordBytes {
 		record := data[pos : pos+ledgerRecordBytes]
+		index := (pos - ledgerHeaderBytes) / ledgerRecordBytes
 		pid := binary.LittleEndian.Uint64(record[0:8])
 		birth := binary.LittleEndian.Uint64(record[8:16])
 		if pid == 0 {
@@ -104,9 +105,12 @@ func (m *Manager) updateClients(lease Lease, clients []int, observed uint64, bir
 			committed := binary.LittleEndian.Uint64(record[24:32])
 			pending := binary.LittleEndian.Uint64(record[32:40])
 			managed := binary.LittleEndian.Uint64(record[40:48])
-			if previous != 0 && committed == 0 && pending == 0 && managed == 0 &&
+			if previous != 0 && slotCanReap(data, index) && committed == 0 && pending == 0 && managed == 0 &&
 				hostProcessGone(previous, birth) {
 				clear(record)
+				if len(data) == ledgerBytes {
+					data[confirmationLedgerBytes+index] = 0
+				}
 			} else if previous != 0 {
 				hostPID = previous | detachedFlag
 			}
@@ -118,7 +122,6 @@ func (m *Manager) updateClients(lease Lease, clients []int, observed uint64, bir
 		}
 
 		if modern {
-			index := (pos - ledgerHeaderBytes) / ledgerRecordBytes
 			offset := confirmationTimesOffset + index*8
 			stamp := data[offset : offset+8]
 			previousStamp := binary.LittleEndian.Uint64(stamp)
@@ -147,7 +150,7 @@ func lockLedger(file *os.File) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if info.Size() != ledgerBytes && info.Size() != legacyLedgerBytes {
+	if info.Size() != ledgerBytes && info.Size() != confirmationLedgerBytes && info.Size() != legacyLedgerBytes {
 		return nil, fmt.Errorf("unsupported ledger size %d", info.Size())
 	}
 	data := make([]byte, info.Size())
@@ -156,6 +159,7 @@ func lockLedger(file *os.File) ([]byte, error) {
 	}
 	version := binary.LittleEndian.Uint64(data[8:16])
 	if (len(data) == ledgerBytes && version != ledgerVersion) ||
+		(len(data) == confirmationLedgerBytes && version != confirmationLedgerVersion) ||
 		(len(data) == legacyLedgerBytes && version != legacyLedgerVersion) {
 		return nil, fmt.Errorf("unsupported ledger version %d", version)
 	}
@@ -164,18 +168,23 @@ func lockLedger(file *os.File) ([]byte, error) {
 
 func writeClientState(file *os.File, data []byte) error {
 	var zero [ledgerRecords * 8]byte
-	if len(data) == ledgerBytes {
+	if len(data) >= confirmationLedgerBytes {
 		// Invalidate before changing client identities. An interrupted update
 		// cannot publish a fresh timestamp for the old PID or its calibration.
 		if _, err := file.WriteAt(zero[:], confirmationTimesOffset); err != nil {
 			return err
 		}
 	}
+	if len(data) == ledgerBytes {
+		if _, err := file.WriteAt(data[confirmationLedgerBytes:], confirmationLedgerBytes); err != nil {
+			return err
+		}
+	}
 	if _, err := file.WriteAt(data[ledgerHeaderBytes:legacyLedgerBytes], ledgerHeaderBytes); err != nil {
 		return err
 	}
-	if len(data) == ledgerBytes {
-		_, err := file.WriteAt(data[confirmationTimesOffset:], confirmationTimesOffset)
+	if len(data) >= confirmationLedgerBytes {
+		_, err := file.WriteAt(data[confirmationTimesOffset:confirmationLedgerBytes], confirmationTimesOffset)
 		return err
 	}
 	return nil
@@ -191,8 +200,8 @@ func (m *Manager) revokeLedger(lease Lease) error {
 	if err != nil {
 		return err
 	}
-	if len(data) == ledgerBytes {
-		clear(data[confirmationTimesOffset:])
+	if len(data) >= confirmationLedgerBytes {
+		clear(data[confirmationTimesOffset:confirmationLedgerBytes])
 	}
 	for pos := ledgerHeaderBytes; pos < legacyLedgerBytes; pos += ledgerRecordBytes {
 		record := data[pos : pos+ledgerRecordBytes]
@@ -253,8 +262,7 @@ func processBirth(proc string) (uint64, error) {
 }
 
 func hostProcessGone(pid, birth uint64) bool {
-	actual, err := processBirth(filepath.Join("/proc", strconv.FormatUint(pid, 10)))
-	return os.IsNotExist(err) || (err == nil && actual != birth)
+	return hostProcessGoneAt(filepath.Join(procRoot, strconv.FormatUint(pid, 10)), birth)
 }
 
 const (
