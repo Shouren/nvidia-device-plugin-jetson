@@ -21,16 +21,17 @@ type Options struct {
 }
 
 type Lease struct {
-	Generation string   `json:"generation"`
-	Resource   string   `json:"resource"`
-	IDs        []string `json:"ids"`
-	LimitMiB   int      `json:"limitMiB"`
-	Pipe       string   `json:"pipe"`
-	Log        string   `json:"log"`
-	Directory  string   `json:"directory"`
-	Status     string   `json:"status"`
-	ServerPID  int      `json:"serverPID"`
-	Binding    *Binding `json:"binding,omitempty"`
+	Generation  string   `json:"generation"`
+	Resource    string   `json:"resource"`
+	IDs         []string `json:"ids"`
+	LimitMiB    int      `json:"limitMiB"`
+	Pipe        string   `json:"pipe"`
+	Log         string   `json:"log"`
+	Directory   string   `json:"directory"`
+	Status      string   `json:"status"`
+	ServerPID   int      `json:"serverPID"`
+	ServerBirth uint64   `json:"serverBirth,omitempty"`
+	Binding     *Binding `json:"binding,omitempty"`
 }
 
 type Binding struct {
@@ -53,12 +54,18 @@ type MPS interface {
 }
 
 const (
-	ledgerRecords            = 64
-	ledgerHeaderBytes        = 16
-	ledgerRecordBytes        = 64
-	ledgerVersion            = 1
-	ledgerBytes              = ledgerHeaderBytes + ledgerRecords*ledgerRecordBytes
-	bytesPerMiB       uint64 = 1 << 20
+	ledgerRecords                  = 64
+	ledgerHeaderBytes              = 16
+	ledgerRecordBytes              = 64
+	legacyLedgerVersion            = 1
+	ledgerVersion                  = 2
+	legacyLedgerBytes              = ledgerHeaderBytes + ledgerRecords*ledgerRecordBytes
+	confirmationBootOffset         = legacyLedgerBytes
+	confirmationNSOffset           = confirmationBootOffset + 16
+	confirmationTimesOffset        = confirmationNSOffset + 8
+	ledgerBytes                    = confirmationTimesOffset + ledgerRecords*8
+	confirmationLifetime           = 35 * time.Second
+	bytesPerMiB             uint64 = 1 << 20
 )
 
 func (l Lease) Ledger() string { return filepath.Join(l.Directory, "ledger") }

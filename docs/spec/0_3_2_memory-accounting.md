@@ -15,11 +15,11 @@
 
 ## MPS 校准与去重
 
-客户端在自身 CUDA Context 中读取 `cudaMemGetInfo().free`。用实际生效的每进程 MPS 配额 `L` 减去同一 GPU 的 `free` 得到 `M`，即该客户端的 MPS 额度消耗。生效配额须考虑 Server 设置和客户端收紧值。仅接收已确认连接到本租约 MPS Server、额度已知且采样可以归因于该进程配额的读数。连接回退、有效配额未知或异常读数均标记为校准不可用。 [NVIDIA MPS 显存额度与 cudaMemGetInfo](https://docs.nvidia.com/dynamo/many-model-serving/per-gpu-compute-and-memory-limits-with-mps)
+客户端在自身 CUDA Context 中读取 `cudaMemGetInfo().free`。用实际生效的每进程 MPS 配额 `L` 减去同一 GPU 的 `free` 得到 `M`，即该客户端的 MPS 额度消耗。生效配额须考虑 Server 设置和客户端收紧值。仅接收连接确认仍有效、额度已知且采样可以归因于该进程配额的读数。确认撤销或到期时，其校准补记退出额度计算。恢复确认后须重新采样，采样提交前复核确认、进程、GPU 和有效额度保持一致。连接回退、有效配额未知或异常读数均标记为校准不可用。 发现客户端有效额度无法验证时，在共享账本锁内按进程身份重新定位记录，清除对应补记。恢复可验证状态后使用新样本。仅移除客户端覆盖的环境变量不足以证明已初始化 CUDA 客户端的实际额度发生变化。 [连接确认规则](0_3_1_quota-switching.md#有效的-mps-确认) · [NVIDIA MPS 显存额度与 cudaMemGetInfo](https://docs.nvidia.com/dynamo/many-model-serving/per-gpu-compute-and-memory-limits-with-mps)
 
 校准项按 **租约代次、进程身份、物理 GPU** 唯一标识。进程身份使用宿主机 PID 与启动时间，物理 GPU 使用稳定设备标识。CUDA Context、容器内设备 ordinal 和采样次数均不产生额外计量项。同一进程的多个 Context 只保留同一 GPU 的一个有效快照，旧快照由新的有效快照替换。退出的进程按节点对账规则处理，在确认 MPS 客户端断开及旧持有关系结束后移除校准项。
 
-在一致的采样点，`H_overlap` 是该进程 Hook 已提交用量中、已由 `M` 计入的字节。例如普通分配、仍活跃的池分配和符合边界的非共享 VMM 分配。校准补记为 `max(0, M - H_overlap)`，用于补充 Context、kernel 本地内存和池保留量等开销。因此合并时保留 Hook 的已提交用量，只额外累加每个进程与 GPU 的净补记。若读数与已确认的重叠范围不一致，应先核对数据，不能用差额抹掉 Hook 已提交用量。
+在一致的采样点，`H_overlap` 是该进程 Hook 已提交用量中、已由 `M` 计入的字节。例如目标组合已验证会进入 MPS 读数的普通分配、仍活跃的池分配和非共享 VMM 分配。API 限额覆盖未知时由 Hook 检查，仅在确认分配已进入 MPS 读数时才计入重叠项。校准补记为 `max(0, M - H_overlap)`，用于补充 Context、kernel 本地内存和池保留量等开销。因此合并时保留 Hook 的已提交用量，只额外累加每个进程与 GPU 的净补记。若读数与已确认的重叠范围不一致，应先核对数据，不能用差额抹掉 Hook 已提交用量。
 
 ### 保留 Hook 同步预扣
 

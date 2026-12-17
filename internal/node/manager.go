@@ -28,9 +28,10 @@ type Manager struct {
 	flightMu sync.Mutex
 	flights  map[string]*allocation
 
-	mu      sync.Mutex
-	leases  map[string]Lease
-	trigger chan struct{}
+	mu                  sync.Mutex
+	leases              map[string]Lease
+	trigger             chan struct{}
+	verifiedMPSPlatform bool
 }
 
 func Open(options Options, mps MPS) (*Manager, error) {
@@ -45,7 +46,7 @@ func Open(options Options, mps MPS) (*Manager, error) {
 			return nil, err
 		}
 	}
-	m := &Manager{options: options, mps: mps, leases: make(map[string]Lease), trigger: make(chan struct{}, 1), flights: make(map[string]*allocation)}
+	m := &Manager{options: options, mps: mps, leases: make(map[string]Lease), trigger: make(chan struct{}, 1), flights: make(map[string]*allocation), verifiedMPSPlatform: verifiedMPSPlatform()}
 	data, err := os.ReadFile(m.journal())
 	if errors.Is(err, os.ErrNotExist) {
 		return m, nil
@@ -62,6 +63,11 @@ func Open(options Options, mps MPS) (*Manager, error) {
 			lease.Log != filepath.Join(options.LogRoot, generation) ||
 			lease.Directory != filepath.Join(options.StateDir, generation) {
 			return nil, fmt.Errorf("invalid paths for lease %s", generation)
+		}
+	}
+	for _, lease := range m.leases {
+		if lease.Status == "reserved" {
+			m.revokeConfirmations(lease)
 		}
 	}
 	return m, nil
@@ -163,6 +169,7 @@ func (m *Manager) allocate(ctx context.Context, batch Batch) ([]Lease, error) {
 			return nil, errors.Join(err, m.rollback(created))
 		}
 		lease.ServerPID = pid
+		lease.ServerBirth = serverBirth(pid)
 		lease.Status = "reserved"
 		created[i] = lease
 	}
@@ -188,6 +195,9 @@ func (m *Manager) initialize(lease Lease) error {
 	data := make([]byte, ledgerBytes)
 	binary.LittleEndian.PutUint64(data[0:8], uint64(lease.LimitMiB)*bytesPerMiB)
 	binary.LittleEndian.PutUint64(data[8:16], ledgerVersion)
+	bootID, namespace := confirmationClockDomain()
+	copy(data[confirmationBootOffset:confirmationNSOffset], bootID[:])
+	binary.LittleEndian.PutUint64(data[confirmationNSOffset:confirmationTimesOffset], namespace)
 	if err := os.WriteFile(lease.Ledger(), data, 0600); err != nil {
 		return err
 	}
@@ -247,7 +257,11 @@ func (m *Manager) Check(ctx context.Context, resource string, ids []string) erro
 					return err
 				}
 			}
-			return m.mps.Check(ctx, lease)
+			err := m.mps.Check(ctx, lease)
+			if err != nil {
+				m.revokeConfirmations(lease)
+			}
+			return err
 		}
 	}
 	return errors.New("no ready lease for requested device IDs")
@@ -265,6 +279,9 @@ func (m *Manager) reconcile(ctx context.Context, evidence Evidence) {
 	defer m.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, CleanupTimeout)
 	defer cancel()
+	var observed uint64
+	var clientBirths map[int]uint64
+	var tookSnapshot bool
 	for generation, lease := range m.leases {
 		if lease.Status == "retiring" || lease.Status == "creating" {
 			if err := m.remove(lease); err != nil {
@@ -287,17 +304,22 @@ func (m *Manager) reconcile(ctx context.Context, evidence Evidence) {
 				continue
 			}
 		}
-		if clients, err := m.mps.Clients(ctx, lease); err == nil {
-			if err := m.updateClients(lease, clients); err != nil {
-				log.Printf("update heartbeat and client state for %s: %v", generation, err)
-			}
+		if !tookSnapshot {
+			observed = confirmationTime()
+			clientBirths = snapshotClientBirths("/proc")
+			tookSnapshot = true
 		}
+		m.refreshConfirmations(ctx, lease, observed, clientBirths)
 		ended, err := evidence.Ended(ctx, lease)
 		if err != nil || !ended {
 			continue
 		}
 		clients, err := m.mps.Clients(ctx, lease)
-		if err != nil || len(clients) != 0 {
+		if err != nil {
+			m.revokeConfirmations(lease)
+			continue
+		}
+		if len(clients) != 0 {
 			continue
 		}
 		if err := m.remove(lease); err != nil {

@@ -73,17 +73,19 @@ public:
         do { locked = flock(fd, LOCK_EX); } while (locked < 0 && errno == EINTR);
         struct stat info{};
         if (locked || fstat(fd, &info) || !S_ISREG(info.st_mode) ||
-            info.st_size != sizeof(Ledger)) return;
-        void* mapping = mmap(nullptr, sizeof(Ledger), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            (info.st_size != sizeof(Ledger) && info.st_size != sizeof(ConfirmedLedger))) return;
+        mapped_size = info.st_size;
+        void* mapping = mmap(nullptr, mapped_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (mapping == MAP_FAILED) return;
         data = static_cast<Ledger*>(mapping);
-        if (data->version != 1 || !data->limit) {
-            munmap(data, sizeof(Ledger));
+        uint64_t version = mapped_size == sizeof(ConfirmedLedger) ? 2 : 1;
+        if (data->version != version || !data->limit) {
+            munmap(data, mapped_size);
             data = nullptr;
         }
     }
     ~SharedLedger() {
-        if (data) munmap(data, sizeof(Ledger));
+        if (data) munmap(data, mapped_size);
         if (fd >= 0) close(fd);
     }
     SharedLedger(const SharedLedger&) = delete;
@@ -91,7 +93,14 @@ public:
 
     Ledger* data{};
 
+    ConfirmedLedger* confirmations() const {
+        if (data && mapped_size == sizeof(ConfirmedLedger))
+            return reinterpret_cast<ConfirmedLedger*>(data);
+        return nullptr;
+    }
+
 private:
+    size_t mapped_size{};
     int fd{-1};
 };
 
@@ -116,12 +125,80 @@ void* heartbeat(void*) {
 }
 
 enum class Change { reserve, commit, rollback, release };
+enum class AllocationPath { ordinary, managed, known_overlap, unknown_overlap };
 
-bool attached(const ProcessUsage& owner) {
-    return owner.mps_host_pid && (owner.mps_host_pid >> 63) == 0;
+constexpr uint64_t confirmation_lifetime = 35ULL * 1000000000;
+
+uint64_t confirmation_time() {
+    timespec now{};
+    if (clock_gettime(CLOCK_BOOTTIME, &now)) return 0;
+    return uint64_t(now.tv_sec) * 1000000000 + uint64_t(now.tv_nsec);
 }
 
-CUresult update(size_t bytes, bool managed, Change change) {
+struct ClockDomain {
+    std::array<uint8_t, 16> boot{};
+    uint64_t time_namespace{};
+};
+
+ClockDomain read_clock_domain() {
+    std::ifstream file("/proc/sys/kernel/random/boot_id");
+    std::string uuid;
+    if (!(file >> uuid)) return {};
+    ClockDomain domain{};
+    size_t digits = 0;
+    for (char c : uuid) {
+        if (c == '-') continue;
+        if (digits >= 32) return {};
+        constexpr char hex[] = "0123456789abcdef";
+        auto digit = std::strchr(hex, c);
+        if (!digit) return {};
+        domain.boot[digits / 2] = (domain.boot[digits / 2] << 4) | (digit - hex);
+        ++digits;
+    }
+    struct stat info{};
+    if (digits != 32 || stat("/proc/self/ns/time", &info)) return {};
+    domain.time_namespace = info.st_ino;
+    return domain;
+}
+
+const ClockDomain& clock_domain() {
+    static thread_local pid_t pid{};
+    static thread_local ClockDomain domain{};
+    const auto current = getpid();
+    if (pid != current) {
+        domain = read_clock_domain();
+        pid = current;
+    }
+    return domain;
+}
+
+uint64_t confirmation_valid(const SharedLedger& shared, const ProcessUsage& owner, uint64_t now,
+                            const ClockDomain& domain) {
+    auto* state = shared.confirmations();
+    if (!state || !owner.mps_host_pid || (owner.mps_host_pid >> 63) ||
+        !domain.time_namespace || domain.time_namespace != state->time_namespace ||
+        std::memcmp(domain.boot.data(), state->boot_id, domain.boot.size())) return 0;
+    auto observed = state->observations[&owner - shared.data->processes];
+    if (!observed || now < observed || now - observed >= confirmation_lifetime) return 0;
+    return observed;
+}
+
+struct MPSConfirmation {
+    uint64_t observed{};
+    uint64_t host_pid{};
+};
+
+bool client_override_seen = std::getenv("CUDA_MPS_PINNED_DEVICE_MEM_LIMIT") != nullptr;
+
+bool client_limit_overridden() {
+    // Removing the variable alone cannot establish the effective limit of
+    // an existing CUDA client.
+    client_override_seen = client_override_seen || std::getenv("CUDA_MPS_PINNED_DEVICE_MEM_LIMIT");
+    return client_override_seen;
+}
+
+CUresult update(size_t bytes, bool managed, Change change, MPSConfirmation confirmation = {},
+                bool invalidate_sample = false) {
     SharedLedger shared;
     if (!shared.data) return CUDA_ERROR_NOT_INITIALIZED;
     auto& ledger = *shared.data;
@@ -133,6 +210,8 @@ CUresult update(size_t bytes, bool managed, Change change) {
         for (auto& slot : ledger.processes) {
             if (slot.pid) continue;
             slot = {};
+            if (auto* state = shared.confirmations())
+                state->observations[&slot - ledger.processes] = 0;
             slot.pid = pid;
             slot.birth = birth;
             slot.heartbeat = monotonic();
@@ -151,12 +230,21 @@ CUresult update(size_t bytes, bool managed, Change change) {
     case Change::reserve: {
         unsigned owners = 0;
         __uint128_t used = 0;
+        const auto now = confirmation_time();
+        const auto domain = clock_domain();
+        const bool overridden = client_limit_overridden();
+        if (overridden) owner->calibration = 0;
+        bool confirmed = false;
         for (auto& slot : ledger.processes) {
             if (!slot.pid) continue;
             ++owners;
-            used += __uint128_t(slot.committed) + slot.pending + slot.calibration;
+            auto valid = confirmation_valid(shared, slot, now, domain);
+            if (&slot == owner)
+                confirmed = !overridden && valid && confirmation.observed == valid &&
+                            confirmation.host_pid == slot.mps_host_pid;
+            used += __uint128_t(slot.committed) + slot.pending + (valid ? slot.calibration : 0);
         }
-        bool enforce = owners > 1 || managed || owner->managed || !attached(*owner);
+        bool enforce = owners > 1 || managed || owner->managed || !confirmed;
         if ((enforce && used + bytes > ledger.limit) ||
             __uint128_t(owner->committed) + owner->pending + bytes > std::numeric_limits<uint64_t>::max()) {
             return CUDA_ERROR_OUT_OF_MEMORY;
@@ -169,6 +257,7 @@ CUresult update(size_t bytes, bool managed, Change change) {
         if (owner->pending < bytes) return CUDA_ERROR_UNKNOWN;
         owner->pending -= bytes;
         owner->committed += bytes;
+        if (invalidate_sample) owner->calibration = 0;
         break;
     case Change::rollback:
         if (owner->pending < bytes || (managed && owner->managed < bytes)) return CUDA_ERROR_UNKNOWN;
@@ -192,6 +281,7 @@ struct Record {
     unsigned maps{};
     bool released{};
     bool managed{};
+    bool unknown_overlap{};
     CUcontext context{};
     pthread_t pending_thread{};
     bool per_thread{};
@@ -206,9 +296,11 @@ std::array<Record, 4096> pointers{};
 std::array<Record, 4096> handles{};
 std::array<Mapping, 4096> mappings{};
 uint64_t seq = 0;
+size_t unknown_overlap_allocations = 0;
 thread_local bool in_native = false;
 uint64_t last_sample = 0;
 CUcontext sampled_context = nullptr;
+MPSConfirmation sampled_confirmation{};
 std::unordered_set<CUfunction> known_kernels;
 bool pending_kernel_refresh = false;
 bool shared_backing = false;
@@ -227,40 +319,78 @@ CUcontext current_context() {
     return context;
 }
 
-void sample(bool force = false) {
-    const auto now = monotonic();
-    const auto context = current_context();
-    if (shared_backing || !context || (!force && context == sampled_context && now - last_sample < 10000000)) return;
-    last_sample = now;
-    sampled_context = context;
+bool current_integrated_device() {
+    static auto count = driver_symbol<decltype(&cuDeviceGetCount)>("cuDeviceGetCount");
+    static auto current = driver_symbol<decltype(&cuCtxGetDevice)>("cuCtxGetDevice");
+    static auto attribute = driver_symbol<decltype(&cuDeviceGetAttribute)>("cuDeviceGetAttribute");
+    int devices{}, integrated{};
+    CUdevice device{};
+    return count && current && attribute && count(&devices) == CUDA_SUCCESS && devices == 1 &&
+           current(&device) == CUDA_SUCCESS && device == 0 &&
+           attribute(&integrated, CU_DEVICE_ATTRIBUTE_INTEGRATED, device) == CUDA_SUCCESS && integrated == 1;
+}
+
+void clear_calibration(uint64_t pid, uint64_t birth) {
+    sampled_confirmation = {};
+    SharedLedger shared;
+    auto* owner = shared.data ? process(*shared.data, pid, birth) : nullptr;
+    if (owner) owner->calibration = 0;
+}
+
+MPSConfirmation sample(bool force = false) {
     const auto pid = uint64_t(getpid());
     const auto birth = birth_time();
-    uint64_t limit, host_pid, committed, managed;
+    if (client_limit_overridden()) {
+        clear_calibration(pid, birth);
+        return {};
+    }
+
+    const auto now = monotonic();
+    const auto context = current_context();
+    if (shared_backing || unknown_overlap_allocations) {
+        sampled_confirmation = {};
+        return {};
+    }
+    if (!context) {
+        if (sampled_confirmation.observed) clear_calibration(pid, birth);
+        return {};
+    }
+    uint64_t limit, host_pid, committed, managed, observed;
+    const auto domain = clock_domain();
     {
         SharedLedger shared;
         auto* owner = shared.data ? process(*shared.data, pid, birth) : nullptr;
-        if (!owner || !attached(*owner) || owner->pending) return;
-        // An application that supplies a tighter device limit is still metered
-        // by the Hook. This sample cannot attribute its effective MPS limit.
-        if (std::getenv("CUDA_MPS_PINNED_DEVICE_MEM_LIMIT")) {
-            owner->calibration = 0;
-            return;
-        }
+        if (!owner || owner->pending) return {};
+        observed = confirmation_valid(shared, *owner, confirmation_time(), domain);
+        if (!observed) return {};
         limit = shared.data->limit;
         host_pid = owner->mps_host_pid;
         committed = owner->committed;
         managed = owner->managed;
     }
+    if (!force && context == sampled_context && now >= last_sample && now - last_sample < 10000000 &&
+        observed == sampled_confirmation.observed && host_pid == sampled_confirmation.host_pid)
+        return sampled_confirmation;
+
     static auto query = driver_symbol<decltype(&cuMemGetInfo_v2)>("cuMemGetInfo_v2");
     size_t free_bytes{}, total_bytes{};
-    if (!query || query(&free_bytes, &total_bytes) || free_bytes > limit || committed < managed) return;
+    if (!current_integrated_device() || !query || query(&free_bytes, &total_bytes) != CUDA_SUCCESS ||
+        free_bytes > limit || free_bytes > total_bytes || committed < managed || client_limit_overridden()) {
+        clear_calibration(pid, birth);
+        return {};
+    }
     const auto used = limit - free_bytes;
     const auto overlap = committed - managed;
     SharedLedger shared;
     auto* owner = shared.data ? process(*shared.data, pid, birth) : nullptr;
     if (!owner || owner->mps_host_pid != host_pid || owner->pending ||
-        owner->committed != committed || owner->managed != managed) return;
+        confirmation_valid(shared, *owner, confirmation_time(), domain) != observed ||
+        owner->committed != committed || owner->managed != managed) return {};
     owner->calibration = used > overlap ? used - overlap : 0;
+    last_sample = now;
+    sampled_context = context;
+    sampled_confirmation = {observed, host_pid};
+    return sampled_confirmation;
 }
 
 struct Forward {
@@ -269,22 +399,28 @@ struct Forward {
 };
 
 template<class Records, class Call, class Key>
-CUresult tracked_allocate(Records& records, size_t bytes, Call call, Key get_key, bool managed = false) {
+CUresult tracked_allocate(Records& records, size_t bytes, Call call, Key get_key,
+                          AllocationPath path = AllocationPath::unknown_overlap) {
     if (in_native || !bytes) return call();
     std::lock_guard<std::mutex> guard(local);
     Record* empty = nullptr;
     for (auto& record : records) if (!record.bytes) { empty = &record; break; }
     if (!empty) return CUDA_ERROR_OUT_OF_MEMORY;
     Forward forward;
-    sample();
-    auto rc = update(bytes, managed, Change::reserve);
+    const auto confirmation = sample();
+    const bool managed = path == AllocationPath::managed;
+    const bool unknown = path == AllocationPath::unknown_overlap;
+    auto rc = update(bytes, managed, Change::reserve,
+                     path == AllocationPath::ordinary ? confirmation : MPSConfirmation{});
     if (rc != CUDA_SUCCESS) return rc;
     rc = call();
     if (rc == CUDA_SUCCESS) {
         *empty = {get_key(), bytes};
         empty->managed = managed;
+        empty->unknown_overlap = unknown;
+        if (unknown) ++unknown_overlap_allocations;
         empty->context = current_context();
-        auto accounted = update(bytes, managed, Change::commit);
+        auto accounted = update(bytes, managed, Change::commit, {}, unknown);
         if (accounted != CUDA_SUCCESS) return accounted;
         sample();
     } else {
@@ -294,7 +430,10 @@ CUresult tracked_allocate(Records& records, size_t bytes, Call call, Key get_key
 }
 
 void refund(Record& record) {
-    if (update(record.bytes, record.managed, Change::release) == CUDA_SUCCESS) record = {};
+    if (update(record.bytes, record.managed, Change::release) == CUDA_SUCCESS) {
+        if (record.unknown_overlap) --unknown_overlap_allocations;
+        record = {};
+    }
 }
 template<class Records>
 Record* find_record(Records& records, uint64_t key) {
@@ -347,11 +486,11 @@ CUresult sync(CUstream stream, bool context, bool per_thread, Call call) {
 
 extern "C" CUresult CUDAAPI cuMemAlloc_v2(CUdeviceptr* ptr, size_t bytes) {
     LOAD(cuMemAlloc_v2);
-    return tracked_allocate(pointers, bytes, [&]{ return native(ptr, bytes); }, [&]{ return *ptr; });
+    return tracked_allocate(pointers, bytes, [&]{ return native(ptr, bytes); }, [&]{ return *ptr; }, AllocationPath::ordinary);
 }
 extern "C" CUresult CUDAAPI cuMemAllocManaged(CUdeviceptr* ptr, size_t bytes, unsigned flags) {
     LOAD(cuMemAllocManaged);
-    return tracked_allocate(pointers, bytes, [&]{ return native(ptr, bytes, flags); }, [&]{ return *ptr; }, true);
+    return tracked_allocate(pointers, bytes, [&]{ return native(ptr, bytes, flags); }, [&]{ return *ptr; }, AllocationPath::managed);
 }
 extern "C" CUresult CUDAAPI cuMemFree_v2(CUdeviceptr ptr) {
     LOAD(cuMemFree_v2);
@@ -368,14 +507,14 @@ extern "C" CUresult CUDAAPI cuMemFree_v2(CUdeviceptr ptr) {
 #define WRAP_ASYNC_ALLOC(name) \
 extern "C" CUresult CUDAAPI name(CUdeviceptr* ptr, size_t bytes, CUstream s) { \
     LOAD(name); \
-    return tracked_allocate(pointers, bytes, [&]{ return native(ptr, bytes, s); }, [&]{ return *ptr; }); \
+    return tracked_allocate(pointers, bytes, [&]{ return native(ptr, bytes, s); }, [&]{ return *ptr; }, AllocationPath::known_overlap); \
 }
 WRAP_ASYNC_ALLOC(cuMemAllocAsync)
 WRAP_ASYNC_ALLOC(cuMemAllocAsync_ptsz)
 #define WRAP_POOL_ALLOC(name) \
 extern "C" CUresult CUDAAPI name(CUdeviceptr* ptr, size_t bytes, CUmemoryPool pool, CUstream s) { \
     LOAD(name); \
-    return tracked_allocate(pointers, bytes, [&]{ return native(ptr, bytes, pool, s); }, [&]{ return *ptr; }); \
+    return tracked_allocate(pointers, bytes, [&]{ return native(ptr, bytes, pool, s); }, [&]{ return *ptr; }, AllocationPath::known_overlap); \
 }
 WRAP_POOL_ALLOC(cuMemAllocFromPoolAsync)
 WRAP_POOL_ALLOC(cuMemAllocFromPoolAsync_ptsz)
@@ -404,7 +543,11 @@ extern "C" CUresult CUDAAPI cuCtxSynchronize() {
 extern "C" CUresult CUDAAPI cuMemCreate(CUmemGenericAllocationHandle* h, size_t bytes,
                                         const CUmemAllocationProp* prop, unsigned long long flags) {
     LOAD(cuMemCreate);
-    return tracked_allocate(handles, bytes, [&]{ return native(h, bytes, prop, flags); }, [&]{ return *h; });
+    const bool known = prop && prop->type == CU_MEM_ALLOCATION_TYPE_PINNED &&
+                       prop->location.type == CU_MEM_LOCATION_TYPE_DEVICE && prop->location.id == 0 &&
+                       prop->requestedHandleTypes == CU_MEM_HANDLE_TYPE_NONE && !flags;
+    return tracked_allocate(handles, bytes, [&]{ return native(h, bytes, prop, flags); }, [&]{ return *h; },
+                            known ? AllocationPath::known_overlap : AllocationPath::unknown_overlap);
 }
 extern "C" CUresult CUDAAPI cuMemMap(CUdeviceptr p, size_t bytes, size_t offset,
                                      CUmemGenericAllocationHandle h, unsigned long long flags) {

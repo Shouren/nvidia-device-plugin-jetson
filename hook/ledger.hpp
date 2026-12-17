@@ -26,3 +26,16 @@ static_assert(sizeof(ProcessUsage) == 64);
 static_assert(offsetof(ProcessUsage, mps_host_pid) == 56);
 static_assert(offsetof(Ledger, processes) == 16);
 static_assert(sizeof(Ledger) == 4112);
+
+// v2 extends the v1 ledger. Existing leases keep their original mapping size.
+struct ConfirmedLedger {
+    Ledger usage;
+    uint8_t boot_id[16];
+    uint64_t time_namespace;
+    uint64_t observations[64];
+};
+
+static_assert(offsetof(ConfirmedLedger, boot_id) == 4112);
+static_assert(offsetof(ConfirmedLedger, time_namespace) == 4128);
+static_assert(offsetof(ConfirmedLedger, observations) == 4136);
+static_assert(sizeof(ConfirmedLedger) == 4648);
