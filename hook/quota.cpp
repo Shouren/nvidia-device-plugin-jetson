@@ -25,6 +25,16 @@
 #include <unistd.h>
 
 #undef cuGetProcAddress
+#ifdef JETSON_QUOTA_HOOK_TESTING
+#ifndef CLOCK_BOOTTIME
+#define CLOCK_BOOTTIME CLOCK_MONOTONIC
+#endif
+void* jetson_quota_test_driver_symbol(const char* name);
+uint64_t jetson_quota_test_birth_time();
+bool jetson_quota_test_intercept_update(size_t bytes, bool managed, int change,
+                                        const std::chrono::steady_clock::time_point* deadline,
+                                        CUresult* out);
+#endif
 extern "C" CUresult CUDAAPI cuGetProcAddress(const char*, void**, int, cuuint64_t);
 extern "C" CUresult CUDAAPI cuMemAllocAsync_ptsz(CUdeviceptr*, size_t, CUstream);
 extern "C" CUresult CUDAAPI cuMemAllocFromPoolAsync_ptsz(CUdeviceptr*, size_t, CUmemoryPool, CUstream);
@@ -32,21 +42,30 @@ extern "C" CUresult CUDAAPI cuMemFreeAsync_ptsz(CUdeviceptr, CUstream);
 extern "C" CUresult CUDAAPI cuStreamSynchronize_ptsz(CUstream);
 
 namespace {
+#ifndef JETSON_QUOTA_HOOK_TESTING
 using Lookup = void* (*)(void*, const char*);
 
 Lookup libc_lookup() {
     static auto lookup = reinterpret_cast<Lookup>(dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17"));
     return lookup;
 }
+#endif
 
 template<class Function>
 Function driver_symbol(const char* name) {
+#ifdef JETSON_QUOTA_HOOK_TESTING
+    return reinterpret_cast<Function>(jetson_quota_test_driver_symbol(name));
+#else
     static void* driver = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
     auto lookup = libc_lookup();
     return driver && lookup ? reinterpret_cast<Function>(lookup(driver, name)) : nullptr;
+#endif
 }
 
 uint64_t birth_time() {
+#ifdef JETSON_QUOTA_HOOK_TESTING
+    return jetson_quota_test_birth_time();
+#else
     std::ifstream file("/proc/self/stat");
     std::string line;
     if (!std::getline(file, line)) return 0;
@@ -58,6 +77,7 @@ uint64_t birth_time() {
     uint64_t birth = 0;
     fields >> birth;
     return birth;
+#endif
 }
 
 uint64_t monotonic() {
@@ -171,6 +191,7 @@ ProcessUsage* process(Ledger& ledger, uint64_t pid, uint64_t birth) {
     return nullptr;
 }
 
+#ifndef JETSON_QUOTA_HOOK_TESTING
 void* heartbeat(void*) {
     const auto pid = uint64_t(getpid());
     const auto birth = birth_time();
@@ -184,6 +205,7 @@ void* heartbeat(void*) {
         while (nanosleep(&interval, &interval) && errno == EINTR) {}
     }
 }
+#endif
 
 enum class Change { reserve, commit, rollback, release, backing };
 enum class Backing { unchanged, attempt, preserved, rejected };
@@ -263,6 +285,11 @@ CUresult update(size_t bytes, bool managed, Change change, MPSConfirmation confi
                 bool invalidate_sample = false, Backing backing = Backing::unchanged,
                 const AdmissionDeadline* deadline = nullptr, bool* full = nullptr) {
     if (full) *full = false;
+#ifdef JETSON_QUOTA_HOOK_TESTING
+    CUresult injected = CUDA_SUCCESS;
+    if (jetson_quota_test_intercept_update(bytes, managed, static_cast<int>(change), deadline, &injected))
+        return injected;
+#endif
     SharedLedger shared(deadline);
     if (!shared.data || (deadline && AdmissionClock::now() >= *deadline)) return CUDA_ERROR_NOT_INITIALIZED;
     const bool tracks_backing = shared.reap_flag(shared.data->processes[0]) != nullptr;
@@ -284,12 +311,14 @@ CUresult update(size_t bytes, bool managed, Change change, MPSConfirmation confi
             slot.birth = birth;
             slot.heartbeat = monotonic();
             if (auto* flag = shared.reap_flag(slot)) *flag = 0;
+#ifndef JETSON_QUOTA_HOOK_TESTING
             pthread_t thread;
             if (pthread_create(&thread, nullptr, heartbeat, nullptr)) {
                 slot = {};
                 return CUDA_ERROR_NOT_INITIALIZED;
             }
             pthread_detach(thread);
+#endif
             if (auto* flag = shared.reap_flag(slot)) {
                 *flag = slot_reap_safe;
                 register_exit_notification(pid);
@@ -403,6 +432,13 @@ Backing failed_backing(CUresult result) {
     }
 }
 
+enum class RecordState : uint8_t {
+    empty,
+    active,
+    pending_free,
+    pending_refund,
+};
+
 struct Record {
     uint64_t key{};
     size_t bytes{};
@@ -412,8 +448,9 @@ struct Record {
     bool released{};
     bool managed{};
     bool unknown_overlap{};
+    RecordState state{};
     CUcontext context{};
-    pthread_t pending_thread{};
+    uint64_t pending_thread{};
     bool per_thread{};
 };
 struct Mapping {
@@ -426,7 +463,9 @@ std::array<Record, 4096> pointers{};
 std::array<Record, 4096> handles{};
 std::array<Mapping, 4096> mappings{};
 uint64_t seq = 0;
+std::atomic<uint64_t> next_thread_instance{0};
 size_t unknown_overlap_allocations = 0;
+size_t pending_refund_allocations = 0;
 thread_local bool in_native = false;
 uint64_t last_sample = 0;
 CUcontext sampled_context = nullptr;
@@ -435,11 +474,20 @@ std::unordered_set<CUfunction> known_kernels;
 bool pending_kernel_refresh = false;
 bool shared_backing = false;
 
+uint64_t current_thread_instance() {
+    thread_local const uint64_t id = next_thread_instance.fetch_add(1, std::memory_order_relaxed) + 1;
+    return id;
+}
+
 CUcontext current_context() {
     static auto current = driver_symbol<decltype(&cuCtxGetCurrent)>("cuCtxGetCurrent");
     CUcontext context{};
-    if (current) current(&context);
+    if (!current || current(&context) != CUDA_SUCCESS || !context) return nullptr;
     return context;
+}
+
+bool same_valid_context(CUcontext allocation_context, CUcontext synchronized_context) {
+    return allocation_context && synchronized_context && allocation_context == synchronized_context;
 }
 
 bool current_integrated_device() {
@@ -521,6 +569,34 @@ struct Forward {
     ~Forward() { in_native = false; }
 };
 
+void mark_pending_refund(Record& record) {
+    if (record.state != RecordState::pending_refund) {
+        record.state = RecordState::pending_refund;
+        ++pending_refund_allocations;
+    }
+}
+
+bool refund(Record& record, const AdmissionDeadline* deadline = nullptr) {
+    if (update(record.bytes, record.managed, Change::release, {}, false, Backing::unchanged, deadline) ==
+        CUDA_SUCCESS) {
+        if (record.unknown_overlap) --unknown_overlap_allocations;
+        if (record.state == RecordState::pending_refund) --pending_refund_allocations;
+        record = {};
+        return true;
+    }
+    return false;
+}
+
+void retry_pending_refunds(const AdmissionDeadline* deadline = nullptr) {
+    if (!pending_refund_allocations) return;
+    for (auto& record : pointers) {
+        if (!record.bytes || record.state != RecordState::pending_refund) continue;
+        if (deadline && AdmissionClock::now() >= *deadline) break;
+        refund(record, deadline);
+        if (!pending_refund_allocations) break;
+    }
+}
+
 template<class Records, class Call, class Key>
 CUresult tracked_allocate(Records& records, size_t bytes, Call call, Key get_key,
                           AllocationPath path = AllocationPath::unknown_overlap) {
@@ -528,6 +604,10 @@ CUresult tracked_allocate(Records& records, size_t bytes, Call call, Key get_key
     const auto deadline = AdmissionClock::now() + registration_budget;
     std::unique_lock<std::timed_mutex> guard(local, std::defer_lock);
     if (!guard.try_lock_until(deadline)) return CUDA_ERROR_NOT_INITIALIZED;
+    if (&records == &pointers && pending_refund_allocations) {
+        retry_pending_refunds(&deadline);
+        if (AdmissionClock::now() >= deadline) return CUDA_ERROR_NOT_INITIALIZED;
+    }
     Record* empty = nullptr;
     for (auto& record : records) if (!record.bytes) { empty = &record; break; }
     if (!empty) return CUDA_ERROR_OUT_OF_MEMORY;
@@ -545,6 +625,7 @@ CUresult tracked_allocate(Records& records, size_t bytes, Call call, Key get_key
         *empty = {get_key(), bytes};
         empty->managed = managed;
         empty->unknown_overlap = unknown;
+        empty->state = RecordState::active;
         if (unknown) ++unknown_overlap_allocations;
         empty->context = current_context();
         auto accounted = update(bytes, managed, Change::commit, {}, unknown,
@@ -574,15 +655,18 @@ CUresult tracked_shared_backing(Call call) {
     return rc == CUDA_SUCCESS ? accounted : rc;
 }
 
-void refund(Record& record) {
-    if (update(record.bytes, record.managed, Change::release) == CUDA_SUCCESS) {
-        if (record.unknown_overlap) --unknown_overlap_allocations;
-        record = {};
-    }
-}
 template<class Records>
 Record* find_record(Records& records, uint64_t key) {
     for (auto& r : records) if (r.bytes && r.key == key) return &r;
+    return nullptr;
+}
+
+Record* find_active_pointer(CUdeviceptr ptr) {
+    if (!ptr) return nullptr;
+    for (auto& record : pointers) {
+        // A reused address can still have older releases waiting for synchronization or refund.
+        if (record.bytes && record.state == RecordState::active && record.key == ptr) return &record;
+    }
     return nullptr;
 }
 
@@ -592,11 +676,12 @@ CUresult async_free(CUdeviceptr ptr, CUstream stream, bool per_thread, Call call
     std::lock_guard<std::timed_mutex> guard(local);
     Forward forward;
     auto rc = call();
-    if (rc == CUDA_SUCCESS) if (auto* r = find_record(pointers, ptr)) {
+    if (rc == CUDA_SUCCESS) if (auto* r = find_active_pointer(ptr)) {
         r->pending_stream = stream;
         r->per_thread = per_thread;
-        r->pending_thread = pthread_self();
+        r->pending_thread = current_thread_instance();
         r->sequence = ++seq;
+        r->state = RecordState::pending_free;
     }
     return rc;
 }
@@ -614,11 +699,20 @@ CUresult sync(CUstream stream, bool context, bool per_thread, Call call) {
     if (rc != CUDA_SUCCESS) return rc;
     std::lock_guard<std::timed_mutex> guard(local);
     const auto synchronized_context = current_context();
+    const auto thread_id = per_thread ? current_thread_instance() : 0;
     for (auto& r : pointers) {
-        bool matches_stream = r.pending_stream == stream && r.per_thread == per_thread &&
-                              (!per_thread || pthread_equal(r.pending_thread, pthread_self()));
-        if (r.bytes && r.sequence && r.sequence <= through && r.context == synchronized_context &&
-            (context || matches_stream)) refund(r);
+        if (!r.bytes) continue;
+        if (r.state == RecordState::pending_free) {
+            bool matches_stream = r.pending_stream == stream && r.per_thread == per_thread &&
+                                  (!per_thread || (r.pending_thread && r.pending_thread == thread_id));
+            if (same_valid_context(r.context, synchronized_context) && r.sequence && r.sequence <= through &&
+                (context || matches_stream)) {
+                mark_pending_refund(r);
+                refund(r);
+            }
+        } else if (r.state == RecordState::pending_refund) {
+            refund(r);
+        }
     }
     sample(pending_kernel_refresh);
     pending_kernel_refresh = false;
@@ -644,7 +738,10 @@ extern "C" CUresult CUDAAPI cuMemFree_v2(CUdeviceptr ptr) {
     Forward forward;
     auto rc = native(ptr);
     if (rc == CUDA_SUCCESS) {
-        if (auto* r = find_record(pointers, ptr)) refund(*r);
+        if (auto* r = find_active_pointer(ptr)) {
+            mark_pending_refund(*r);
+            refund(*r);
+        }
         sample();
     }
     return rc;
@@ -838,12 +935,14 @@ void wrap(const char* name, int version, cuuint64_t flags, void** ptr) {
 }
 }
 
+#ifndef JETSON_QUOTA_HOOK_TESTING
 extern "C" void* dlsym(void* handle, const char* name) noexcept {
     const auto lookup = libc_lookup();
     void* address = lookup ? lookup(handle, name) : nullptr;
     if (address) if (auto replacement = hook(name)) return replacement;
     return address;
 }
+#endif
 extern "C" CUresult CUDAAPI cuGetProcAddress(const char* name, void** ptr, int ver, cuuint64_t flags) {
     LOAD(cuGetProcAddress);
     const auto rc = native(name, ptr, ver, flags);

@@ -25,6 +25,8 @@
 
 首版按受控镜像和已验证的 CUDA API 划定适用范围。已确认的 Context、kernel 本地内存和显存池保留量按 [MPS 校准与去重规则](0_3_2_memory-accounting.md#mps-校准与去重)补记。跨进程共享 backing 的去重边界及显存池复用可能受限的情况见[显存计量章节](0_3_2_memory-accounting.md)。Jetson 的 CPU 和 iGPU 共用 DRAM，节点配置的可调度预算需给驱动、MPS、框架缓存和主机进程留出余量。
 
+指针分配按实例计量，释放只匹配同地址的活跃实例。异步释放须取得对应 Context 和同步范围的完成证据。CUDA 释放完成后，账本归还失败的实例继续计量并独立重试，不再参与地址匹配。 [分配实例与归还规则](0_3_2_memory-accounting.md#异步释放与地址复用)
+
 当前板卡为 Jetson Orin NX、JetPack 6.2、L4T 36.4.3、CUDA 12.6、旧版 MPS 12060。已实测两套旧版 daemon/server 使用同一块 GPU，两个非特权 Docker 容器可以分别连接各自的 Server。多进程 Hook 验证覆盖直连 CUDA 和旧版 MPS，以及 Driver API 和静态、动态 cudart 的 Runtime API。Kubernetes 端到端接入仍待验证。
 
 ## 后续独立目标：物理显存硬隔离
