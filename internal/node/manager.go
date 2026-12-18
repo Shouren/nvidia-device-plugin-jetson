@@ -79,7 +79,9 @@ func validGeneration(generation string) bool {
 	return err == nil && len(bytes) == 12
 }
 
-func (m *Manager) journal() string { return filepath.Join(m.options.StateDir, "leases.json") }
+const leaseJournal = "leases.json"
+
+func (m *Manager) journal() string { return filepath.Join(m.options.StateDir, leaseJournal) }
 
 func (m *Manager) Allocate(ctx context.Context, batch Batch) ([]Lease, error) {
 	request := Batch{Resource: batch.Resource, Requests: make([][]string, len(batch.Requests))}
@@ -152,7 +154,7 @@ func (m *Manager) allocate(ctx context.Context, batch Batch) ([]Lease, error) {
 			Pipe:      filepath.Join(m.options.PipeRoot, generation),
 			Log:       filepath.Join(m.options.LogRoot, generation),
 			Directory: filepath.Join(m.options.StateDir, generation),
-			Status:    "creating",
+			Status:    "creating", DaemonLaunch: daemonNotStarted,
 		})
 	}
 	for _, lease := range created {
@@ -165,12 +167,23 @@ func (m *Manager) allocate(ctx context.Context, batch Batch) ([]Lease, error) {
 		if err := m.initialize(lease); err != nil {
 			return nil, errors.Join(err, m.rollback(created))
 		}
-		pid, err := m.mps.Start(ctx, lease)
+		if err := ctx.Err(); err != nil {
+			return nil, errors.Join(err, m.rollback(created))
+		}
+		// The daemon may outlive both the command and the Manager. Record the
+		// attempt before launching so recovery will wait for its identity.
+		lease.DaemonLaunch = daemonStarting
+		if err := m.persistLease(lease); err != nil {
+			return nil, errors.Join(err, m.rollback(created))
+		}
+		err := m.mps.Start(ctx, &lease)
+		created[i] = lease // Cleanup also needs the identities from a partial start.
 		if err != nil {
 			return nil, errors.Join(err, m.rollback(created))
 		}
-		lease.ServerPID = pid
-		lease.ServerBirth = serverBirth(pid)
+		if lease.ServerPID <= 0 || lease.ServerBirth == 0 {
+			return nil, errors.Join(errors.New("cannot reserve MPS lease without a verified server identity"), m.rollback(created))
+		}
 		lease.Status = "reserved"
 		m.watchSlots(lease)
 		created[i] = lease
@@ -223,13 +236,21 @@ func (m *Manager) rollback(leases []Lease) error {
 	return result
 }
 
+func (m *Manager) persistLease(lease Lease) error {
+	m.leases[lease.Generation] = lease
+	return storeJSON(m.journal(), m.leases)
+}
+
 func (m *Manager) remove(lease Lease) error {
 	ctx, cancel := context.WithTimeout(context.Background(), CleanupTimeout)
 	defer cancel()
 	lease.Status = "retiring"
-	m.leases[lease.Generation] = lease
-	if err := storeJSON(m.journal(), m.leases); err != nil {
-		return err
+	prepareErr := m.mps.PrepareStop(&lease)
+	if err := m.persistLease(lease); err != nil {
+		return errors.Join(prepareErr, err)
+	}
+	if prepareErr != nil {
+		return fmt.Errorf("prepare MPS cleanup for lease %s: %w", lease.Generation, prepareErr)
 	}
 	if err := m.mps.Stop(ctx, lease); err != nil {
 		return fmt.Errorf("stop MPS lease %s: %w", lease.Generation, err)
@@ -259,7 +280,12 @@ func (m *Manager) Check(ctx context.Context, resource string, ids []string) erro
 					return err
 				}
 			}
-			err := m.mps.Check(ctx, lease)
+			var err error
+			if lease.ServerPID <= 0 || lease.ServerBirth == 0 {
+				err = errors.New("MPS lease has no recorded server identity")
+			} else {
+				err = m.mps.Check(ctx, lease)
+			}
 			if err != nil {
 				m.revokeConfirmations(lease)
 			}
@@ -311,7 +337,14 @@ func (m *Manager) reconcile(ctx context.Context, evidence Evidence) {
 		clients, err := m.mps.Clients(ctx, lease)
 		if err != nil {
 			m.revokeConfirmations(lease)
-			continue
+			checker, ok := m.mps.(interface{ Stopped(Lease) (bool, error) })
+			if !ok {
+				continue
+			}
+			stopped, err := checker.Stopped(lease)
+			if err != nil || !stopped {
+				continue
+			}
 		}
 		if len(clients) != 0 {
 			continue

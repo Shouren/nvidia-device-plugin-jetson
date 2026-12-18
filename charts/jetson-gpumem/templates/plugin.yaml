@@ -1,0 +1,75 @@
+{{- include "jetson-gpumem.validate" . }}
+{{- $component := list . "plugin" }}
+{{- $paths := .Values.paths }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "jetson-gpumem.name" $component }}
+  labels: {{- include "jetson-gpumem.labels" $component | nindent 4 }}
+spec:
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 0
+  selector:
+    matchLabels: {{- include "jetson-gpumem.selector" $component | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "jetson-gpumem.selector" $component | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "jetson-gpumem.name" $component }}
+      hostPID: false
+      hostNetwork: false
+      nodeSelector: {{- include "jetson-gpumem.nodeSelector" . | nindent 8 }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: plugin
+          image: {{ include "jetson-gpumem.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - plugin
+            - {{ printf "--gpumem-capacity-mib=%d" (int64 .Values.gpumem.capacityMiB) | quote }}
+            - {{ printf "--resource-name=%s" .Values.gpumem.resourceName | quote }}
+            - {{ printf "--manager-socket=%s/manager.sock" $paths.managerDir | quote }}
+            - {{ printf "--hook-library=%s" $paths.hookLibrary | quote }}
+            - {{ printf "--kubelet-socket=%s/kubelet.sock" $paths.devicePluginDir | quote }}
+            - {{ printf "--plugin-socket=%s/jetson-gpumem.sock" $paths.devicePluginDir | quote }}
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          {{- with .Values.resources.plugin }}
+          resources: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: device-plugins
+              mountPath: {{ $paths.devicePluginDir | quote }}
+            - name: manager-socket
+              mountPath: {{ $paths.managerDir | quote }}
+              readOnly: true
+      volumes:
+        - name: device-plugins
+          hostPath:
+            path: {{ $paths.devicePluginDir | quote }}
+            type: Directory
+        - name: manager-socket
+          hostPath:
+            path: {{ $paths.managerDir | quote }}
+            type: DirectoryOrCreate

@@ -18,17 +18,21 @@ type independentMPS struct {
 	failingSize int
 }
 
-func (m *independentMPS) Start(_ context.Context, lease Lease) (int, error) {
-	m.starts = append(m.starts, lease)
+func (m *independentMPS) Start(_ context.Context, lease *Lease) error {
+	m.starts = append(m.starts, *lease)
 	if lease.LimitMiB == m.failingSize {
-		return 0, errors.New("injected readiness failure")
+		return errors.New("injected readiness failure")
 	}
-	return 1234 + len(m.starts), nil
+	lease.ServerPID = 1234 + len(m.starts)
+	lease.ServerBirth = 100
+	return nil
 }
 func (m *independentMPS) Check(context.Context, Lease) error { return nil }
 func (m *independentMPS) Clients(context.Context, Lease) ([]int, error) {
 	return m.clients, m.clientErr
 }
+func (m *independentMPS) PrepareStop(*Lease) error { return nil }
+
 func (m *independentMPS) Stop(_ context.Context, lease Lease) error {
 	m.stops = append(m.stops, lease)
 	return m.quitErr
@@ -155,5 +159,40 @@ func TestIndependentBatchRollback(t *testing.T) {
 	retry, err := manager.Allocate(ctx, Batch{Resource: independentResource, Requests: [][]string{{"mem-02", "mem-03"}}})
 	if err != nil || len(retry) != 1 {
 		t.Fatalf("failed request still occupies IDs: %v, %v", retry, err)
+	}
+}
+
+func TestRecoveredLeaseWithoutServerIdentityRejectsPreStart(t *testing.T) {
+	ctx := context.Background()
+	fake := &independentMPS{}
+	manager, options := newIndependentManager(t, fake)
+	leases, err := manager.Allocate(ctx, Batch{Resource: independentResource, Requests: [][]string{{"mem-01"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease := leases[0]
+	before, err := os.Stat(lease.Ledger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease.ServerBirth = 0
+	manager.leases[lease.Generation] = lease
+	if err := storeJSON(manager.journal(), manager.leases); err != nil {
+		t.Fatal(err)
+	}
+
+	manager, err = Open(options, fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Check(ctx, independentResource, lease.IDs); err == nil {
+		t.Fatal("PreStart accepted a recovered lease without a Server birth")
+	}
+	if _, err := manager.Allocate(ctx, Batch{Resource: independentResource, Requests: [][]string{lease.IDs}}); err == nil {
+		t.Fatal("unverified lease device IDs could be reallocated")
+	}
+	after, err := os.Stat(lease.Ledger())
+	if err != nil || !os.SameFile(before, after) || len(fake.starts) != 1 {
+		t.Fatalf("old ledger replaced or Server restarted: starts=%d, err=%v", len(fake.starts), err)
 	}
 }

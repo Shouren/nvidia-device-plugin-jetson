@@ -1,7 +1,7 @@
 # 0 Jetson Orin GPU 显存配额整体目标
 
 状态 **设计草案，待 Review**  
-日期 **2026-12-16（北京时间）**
+日期 **2026-12-17（北京时间）**
 
 ## Spec 目录
 
@@ -14,6 +14,7 @@
   - [0.3.1 MPS 与 Hook 的限额切换](0_3_1_quota-switching.md)
   - [0.3.2 CUDA API 的计量与边界](0_3_2_memory-accounting.md)
 - [0.4 验收与实测证据](0_4_validation.md)
+- [0.5 镜像构建与 Helm 部署](0_5_image-and-helm.md)
 
 ## 首版研发目标与适用范围
 
@@ -35,10 +36,12 @@
 
 ## 组件分工
 
+首版通过一个 Helm Chart 在每个目标节点部署两个独立 DaemonSet。Device Plugin、Manager 和安装 CUDA Hook 的 initContainer 共用同一个 Linux arm64 镜像。插件可独立滚动更新，Manager 采用 `OnDelete`，计划内维护前由运维下线节点并排空全部业务。[内网构建与代理](0_5_image-and-helm.md#内网构建与代理)由构建端配置。节点准备和安装参数见 [0.5 镜像构建与 Helm 部署](0_5_image-and-helm.md)。
+
 | 组件 | 职责 |
 | --- | --- |
 | Device Plugin（DaemonSet） | 注册 `gpumem` 并上报健康状态。以每个 `ContainerAllocateRequest` 的设备 ID 为分配输入，按数量计算 MiB，向节点管理进程申请按需创建 Server、Hook 配置和账本。返回该子请求的设备、环境变量和挂载，由 Kubelet 将结果交给对应容器。通过 [Pod Informer](0_1_device-plugin.md#pod-informer) 向节点管理进程提供本节点的 Pod 生命周期信号。 |
-| 节点管理进程（宿主机服务） | 为新分配按需启动 MPS Server，配置并读回每客户端上限，管理租约、Hook 配置和账本。容器运行阶段对照 Kubelet、containerd 和 MPS 客户端状态，确认进程归属并处理校准。收到 Pod 生命周期信号或发现 Hook 心跳超时后核对租约，确认租约结束后回收。 |
+| 节点管理进程（Manager DaemonSet） | 为新分配按需启动 MPS Server，配置并读回每客户端上限，管理租约、Hook 配置和账本。容器运行阶段对照 Kubelet、containerd 和 MPS 客户端状态，确认进程归属并处理校准。收到 Pod 生命周期信号或发现 Hook 心跳超时后核对租约，确认租约结束后回收。 |
 | CUDA Hook（业务容器内） | 拦截受支持的 CUDA Driver API 及动态入口查询，在共享账本中登记进程、预扣、回滚和归还。Hook 无 NVML 依赖，各 CUDA 进程在同一份容器账本内每 60 秒更新各自的心跳。 |
 | containerd/OCI 接入（节点侧） | 在 Kubelet 已应用分配结果后，使用受控 RuntimeClass、运行时元数据和租约代次对账。Pod UID、容器实例及宿主机 PID/cgroup 属于节点运行阶段的信息，分配阶段的输入以 Device Plugin API 提供的设备 ID 为准。 |
 | Pod 模板或准入组件 | 为受控镜像配置宿主机 UID/GID、设备组和 RuntimeClass，并校验 Hook 和 MPS 启动配置。 |
@@ -49,3 +52,4 @@
 2. **业务兼容性。** 确认首版镜像是否依赖 VMM FD 导入导出、未覆盖的异步完成路径或高 release threshold 下长期驻留的池。按实际需求定出兼容清单和显存预算。
 3. **节点接入及恢复。** 按 Kubernetes v1.28 和现有 containerd 1.7.27 验证 RuntimeClass、租约标识传递、客户端 PID 映射和节点对账权限。实测后确定按需启动超时、实例保护阈值和心跳超时阈值，验证[租约回收条件](0_2_1_server-lifecycle.md#租约核对与回收)。
 4. **未完成 GPU 工作的槽位回收。** Jetson Orin NX 实测中，未完成的 kernel 对应客户端已从 MPS 列表消失，GPU 完成标记仍未出现。MPS 客户端断开只能用于确认连接状态。待评审的方案是在共享账本中标记受支持的 kernel 和 CUDA Graph 提交，按对应 Context 或 Stream 的完成证据解除保护，保留无法确认完成或安全终止的槽位。该保护尚未实现。 [进程槽位回收规则与实测](0_2_1_server-lifecycle.md#进程槽位核对与回收)
+5. **节点部署验证。** 在目标 Jetson 上确认 Manager 容器访问旧版 MPS 工具、GPU 设备和宿主机进程所需的挂载与最小权限，验证互斥节点组的预算配置及逐节点升级。详见[部署草案](0_5_image-and-helm.md)。

@@ -1,0 +1,162 @@
+{{- $component := list . "manager" -}}
+{{- $paths := .Values.paths -}}
+{{- $hookDir := dir $paths.hookLibrary -}}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "jetson-gpumem.name" $component }}
+  labels: {{- include "jetson-gpumem.labels" $component | nindent 4 }}
+spec:
+  updateStrategy:
+    type: OnDelete
+  selector:
+    matchLabels: {{- include "jetson-gpumem.selector" $component | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "jetson-gpumem.selector" $component | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "jetson-gpumem.name" $component }}
+      hostPID: true
+      runtimeClassName: {{ .Values.manager.runtimeClassName | quote }}
+      nodeSelector: {{- include "jetson-gpumem.nodeSelector" . | nindent 8 }}
+      {{- with .Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        - name: install-hook
+          image: {{ include "jetson-gpumem.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - install-hook
+            - {{ printf "--hook-library=/host/hook/%s" (base $paths.hookLibrary) | quote }}
+            - "--state-dir=/host/state"
+          env:
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: "void"
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["DAC_OVERRIDE"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: hook
+              mountPath: /host/hook
+            - name: state
+              mountPath: /host/state
+      containers:
+        - name: manager
+          image: {{ include "jetson-gpumem.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - manager
+            - {{ printf "--manager-socket=%s/manager.sock" $paths.managerDir | quote }}
+            - {{ printf "--hook-library=%s" $paths.hookLibrary | quote }}
+            - {{ printf "--state-dir=%s" $paths.stateDir | quote }}
+            - {{ printf "--mps-pipe-root=%s" $paths.pipeRoot | quote }}
+            - {{ printf "--mps-log-root=%s" $paths.logRoot | quote }}
+            - {{ printf "--cri-socket=%s" $paths.criSocket | quote }}
+            - {{ printf "--pod-resources-socket=%s" $paths.podResourcesSocket | quote }}
+            - {{ printf "--mps-control=%s" $paths.mpsControl | quote }}
+            - {{ printf "--mps-uid=%d" (int64 .Values.manager.mpsUID) | quote }}
+            - {{ printf "--mps-gid=%d" (int64 .Values.manager.mpsGID) | quote }}
+            - {{ printf "--mps-max-servers=%d" (int64 .Values.manager.mpsMaxServers) | quote }}
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: "all"
+            - name: NVIDIA_DRIVER_CAPABILITIES
+              value: compute,utility
+            - name: LD_LIBRARY_PATH
+              value: /usr/lib/aarch64-linux-gnu/nvidia:/usr/lib/aarch64-linux-gnu/tegra:/usr/lib/aarch64-linux-gnu
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID", "SYS_PTRACE"]
+            seccompProfile:
+              type: RuntimeDefault
+          {{- with .Values.resources.manager }}
+          resources: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: manager-socket
+              mountPath: {{ $paths.managerDir | quote }}
+            - name: hook
+              mountPath: {{ $hookDir | quote }}
+              readOnly: true
+            - name: state
+              mountPath: {{ $paths.stateDir | quote }}
+            - name: pipe
+              mountPath: {{ $paths.pipeRoot | quote }}
+            - name: logs
+              mountPath: {{ $paths.logRoot | quote }}
+            - name: cri
+              mountPath: {{ dir $paths.criSocket | quote }}
+              readOnly: true
+            {{- if ne (dir $paths.criSocket) (dir $paths.podResourcesSocket) }}
+            - name: pod-resources
+              mountPath: {{ dir $paths.podResourcesSocket | quote }}
+              readOnly: true
+            {{- end }}
+            - name: mps-control
+              mountPath: {{ $paths.mpsControl | quote }}
+              readOnly: true
+            - name: mps-server
+              mountPath: /usr/bin/nvidia-cuda-mps-server
+              readOnly: true
+            - name: tegra-compatible
+              mountPath: /etc/jetson-gpumem/tegra-compatible
+              readOnly: true
+            - name: passwd
+              mountPath: /etc/passwd
+              readOnly: true
+            - name: group
+              mountPath: /etc/group
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        {{- range $name, $value := dict "manager-socket" $paths.managerDir "hook" $hookDir "state" $paths.stateDir "pipe" $paths.pipeRoot "logs" $paths.logRoot }}
+        - name: {{ $name }}
+          hostPath:
+            path: {{ $value | quote }}
+            type: DirectoryOrCreate
+        {{- end }}
+        - name: cri
+          hostPath:
+            path: {{ dir $paths.criSocket | quote }}
+            type: Directory
+        {{- if ne (dir $paths.criSocket) (dir $paths.podResourcesSocket) }}
+        - name: pod-resources
+          hostPath:
+            path: {{ dir $paths.podResourcesSocket | quote }}
+            type: Directory
+        {{- end }}
+        {{- range $name, $value := dict "mps-control" $paths.mpsControl "mps-server" $paths.mpsServer "passwd" "/etc/passwd" "group" "/etc/group" }}
+        - name: {{ $name }}
+          hostPath:
+            path: {{ $value | quote }}
+            type: File
+        {{- end }}
+        - name: tegra-compatible
+          hostPath:
+            path: /sys/firmware/devicetree/base/compatible
+            type: File
+        - name: tmp
+          emptyDir: {}

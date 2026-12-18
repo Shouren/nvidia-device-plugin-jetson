@@ -12,6 +12,11 @@ import (
 
 func verifiedMPSPlatform() bool {
 	compatible, err := os.ReadFile("/proc/device-tree/compatible")
+	if err != nil {
+		// OCI runtimes can mask /sys/firmware. The Chart exposes only this
+		// read-only node file so the Manager can still verify Tegra identity.
+		compatible, err = os.ReadFile("/etc/jetson-gpumem/tegra-compatible")
+	}
 	if err != nil || !bytes.Contains(compatible, []byte("nvidia,tegra234\x00")) {
 		return false
 	}

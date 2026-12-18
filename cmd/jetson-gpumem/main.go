@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -24,11 +25,13 @@ import (
 
 const managerSocket = "/run/jetson-gpumem/manager.sock"
 const hookLibrary = "/opt/jetson-gpumem/libcuda-quota.so"
+const stateDir = "/var/lib/jetson-mps"
+const bundledHook = "/usr/local/lib/jetson-gpumem/libcuda-quota.so"
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if err := run(ctx, os.Args[1:]); err != nil {
+	if err := run(ctx, os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
 		log.Print(err)
 		os.Exit(1)
 	}
@@ -36,7 +39,7 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: jetson-gpumem <plugin|manager> [flags]")
+		return errors.New("usage: jetson-gpumem <plugin|manager|install-hook> [flags]")
 	}
 	name := args[0]
 	flags := flag.NewFlagSet(name, flag.ContinueOnError)
@@ -45,6 +48,18 @@ func run(ctx context.Context, args []string) error {
 	nodeName := flags.String("node-name", os.Getenv("NODE_NAME"), "Kubernetes node name")
 	kubeconfig := flags.String("kubeconfig", "", "Kubeconfig path, or use the in-cluster credentials")
 	switch name {
+	case "install-hook":
+		flags := flag.NewFlagSet(name, flag.ContinueOnError)
+		source := flags.String("source", bundledHook, "Bundled arm64 CUDA Hook")
+		destination := flags.String("hook-library", hookLibrary, "Absolute host path of the installed Hook")
+		state := flags.String("state-dir", stateDir, "Manager lease state directory")
+		if err := flags.Parse(args[1:]); err != nil {
+			return err
+		}
+		if flags.NArg() != 0 {
+			return errors.New("install-hook does not accept positional arguments")
+		}
+		return node.InstallHook(*source, *destination, *state)
 	case "plugin":
 		options := plugin.Options{}
 		flags.StringVar(&options.Resource, "resource-name", "jetson.nvidia.com/gpumem", "Kubernetes extended resource")
@@ -70,7 +85,7 @@ func run(ctx context.Context, args []string) error {
 		return service.Serve(ctx)
 	case "manager":
 		options := node.Options{}
-		flags.StringVar(&options.StateDir, "state-dir", "/var/lib/jetson-mps", "Lease journal and ledger directory")
+		flags.StringVar(&options.StateDir, "state-dir", stateDir, "Lease journal and ledger directory")
 		flags.StringVar(&options.PipeRoot, "mps-pipe-root", "/run/jetson-mps", "MPS pipe root")
 		flags.StringVar(&options.LogRoot, "mps-log-root", "/var/log/jetson-mps", "MPS log root")
 		flags.IntVar(&options.UID, "mps-uid", 1000, "MPS host UID")
@@ -86,6 +101,11 @@ func run(ctx context.Context, args []string) error {
 		if options.UID < 0 || options.GID < 0 || options.MaxServers < 0 {
 			return errors.New("MPS UID, GID and max servers must be nonnegative")
 		}
+		lock, err := node.LockState(options.StateDir)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
 		options.HookLibrary = *library
 		if _, err := os.Stat(options.HookLibrary); err != nil {
 			return fmt.Errorf("load Hook library: %w", err)
@@ -94,14 +114,18 @@ func run(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
+		mps := node.Control{Binary: *control, UID: options.UID, GID: options.GID}
+		if err := mps.Validate(); err != nil {
+			return err
+		}
 		runtime, err := dial(ctx, *criSocket)
 		if err != nil {
-			return err
+			return fmt.Errorf("connect to containerd CRI socket %s: %w", *criSocket, err)
 		}
 		defer runtime.Close()
 		resources, err := dial(ctx, *resourcesSocket)
 		if err != nil {
-			return err
+			return fmt.Errorf("connect to Kubelet PodResources socket %s: %w", *resourcesSocket, err)
 		}
 		defer resources.Close()
 		listener, err := node.ListenUnix(*socket, 0600)
@@ -109,7 +133,6 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		defer listener.Close()
-		mps := node.Control{Binary: *control, UID: options.UID, GID: options.GID}
 		manager, err := node.Open(options, mps)
 		if err != nil {
 			return err
@@ -142,5 +165,7 @@ func kubeClient(nodeName, path string) (*coreclient.CoreV1Client, error) {
 }
 
 func dial(ctx context.Context, socket string) (*grpc.ClientConn, error) {
-	return grpc.DialContext(ctx, "unix://"+socket, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return grpc.DialContext(ctx, "unix://"+socket, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithBlock(), grpc.WithReturnConnectionError())
 }

@@ -20,18 +20,29 @@ type Options struct {
 	HeartbeatTimeout time.Duration
 }
 
+type daemonLaunch string
+
+const (
+	daemonNotStarted daemonLaunch = "not-started"
+	daemonStarting   daemonLaunch = "starting"
+	daemonExited     daemonLaunch = "exited"
+)
+
 type Lease struct {
-	Generation  string   `json:"generation"`
-	Resource    string   `json:"resource"`
-	IDs         []string `json:"ids"`
-	LimitMiB    int      `json:"limitMiB"`
-	Pipe        string   `json:"pipe"`
-	Log         string   `json:"log"`
-	Directory   string   `json:"directory"`
-	Status      string   `json:"status"`
-	ServerPID   int      `json:"serverPID"`
-	ServerBirth uint64   `json:"serverBirth,omitempty"`
-	Binding     *Binding `json:"binding,omitempty"`
+	Generation   string       `json:"generation"`
+	Resource     string       `json:"resource"`
+	IDs          []string     `json:"ids"`
+	LimitMiB     int          `json:"limitMiB"`
+	Pipe         string       `json:"pipe"`
+	Log          string       `json:"log"`
+	Directory    string       `json:"directory"`
+	Status       string       `json:"status"`
+	DaemonLaunch daemonLaunch `json:"daemonLaunch,omitempty"`
+	DaemonPID    int          `json:"daemonPID,omitempty"`
+	DaemonBirth  uint64       `json:"daemonBirth,omitempty"`
+	ServerPID    int          `json:"serverPID"`
+	ServerBirth  uint64       `json:"serverBirth,omitempty"`
+	Binding      *Binding     `json:"binding,omitempty"`
 }
 
 type Binding struct {
@@ -47,9 +58,12 @@ type Batch struct {
 }
 
 type MPS interface {
-	Start(context.Context, Lease) (int, error)
+	// Start records process identities on the lease, including on partial failure.
+	Start(context.Context, *Lease) error
 	Check(context.Context, Lease) error
 	Clients(context.Context, Lease) ([]int, error)
+	// PrepareStop recovers a missing daemon identity without signaling any process.
+	PrepareStop(*Lease) error
 	Stop(context.Context, Lease) error
 }
 

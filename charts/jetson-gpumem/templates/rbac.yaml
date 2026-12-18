@@ -1,0 +1,33 @@
+{{- range $component, $verbs := dict "plugin" (list "list" "watch") "manager" (list "get") }}
+{{- $args := list $ $component }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "jetson-gpumem.name" $args }}
+  labels: {{- include "jetson-gpumem.labels" $args | nindent 4 }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "jetson-gpumem.name" $args }}
+  labels: {{- include "jetson-gpumem.labels" $args | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: {{ $verbs | toJson }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "jetson-gpumem.name" $args }}
+  labels: {{- include "jetson-gpumem.labels" $args | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "jetson-gpumem.name" $args }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "jetson-gpumem.name" $args }}
+    namespace: {{ $.Release.Namespace | quote }}
+{{- end }}

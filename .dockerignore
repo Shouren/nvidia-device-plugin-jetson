@@ -1,0 +1,12 @@
+**
+!Dockerfile
+!go.mod
+!go.sum
+!cmd/
+!cmd/**/*.go
+!internal/
+!internal/**/*.go
+!hook/
+!hook/quota.cpp
+!hook/ledger.hpp
+**/*_test.go

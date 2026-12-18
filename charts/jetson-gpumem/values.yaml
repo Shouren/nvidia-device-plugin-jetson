@@ -1,0 +1,34 @@
+image:
+  repository: ""
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+gpumem:
+  capacityMiB: null
+  resourceName: jetson.nvidia.com/gpumem
+
+nodeSelector:
+  jetson.nvidia.com/gpumem-group: default
+tolerations: []
+resources:
+  plugin: {}
+  manager: {}
+
+manager:
+  mpsUID: 1000
+  mpsGID: 1000
+  mpsMaxServers: 0
+  runtimeClassName: nvidia
+
+paths:
+  devicePluginDir: /var/lib/kubelet/device-plugins
+  managerDir: /run/jetson-gpumem
+  hookLibrary: /opt/jetson-gpumem/libcuda-quota.so
+  stateDir: /var/lib/jetson-mps
+  pipeRoot: /run/jetson-mps
+  logRoot: /var/log/jetson-mps
+  criSocket: /run/containerd/containerd.sock
+  podResourcesSocket: /var/lib/kubelet/pod-resources/kubelet.sock
+  mpsControl: /usr/bin/nvidia-cuda-mps-control
+  mpsServer: /usr/bin/nvidia-cuda-mps-server

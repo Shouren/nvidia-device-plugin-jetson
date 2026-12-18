@@ -6,6 +6,8 @@
 
 拦截受支持的 CUDA Driver API 及动态入口查询，在共享账本中登记进程、预扣、回滚和归还。Hook 无 NVML 依赖，所有进程使用同一份容器账本。
 
+Manager Pod 的 initContainer 从与 Manager 相同的镜像安装 aarch64 Hook。安装位置和更新条件见[Hook 安装](0_5_image-and-helm.md#hook-安装)。业务镜像无需预装本项目的 Hook。
+
 Device Plugin 通过 `LD_PRELOAD` 注入 aarch64 Hook。从第一个进程的第一笔申请开始记账，同一容器中的进程共享一个租约账本。注入配置见 [0.1.2 容器分配](0_1_2_container-allocation.md)。
 
 ## 共享账本心跳

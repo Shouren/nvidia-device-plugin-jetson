@@ -1,0 +1,244 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "image": {
+      "type": "object",
+      "properties": {
+        "repository": {
+          "type": "string",
+          "pattern": "^(?:[a-z0-9.-]+(?::[0-9]+)?/)?[a-z0-9]+(?:[._-]+[a-z0-9]+)*(?:/[a-z0-9]+(?:[._-]+[a-z0-9]+)*)*$"
+        },
+        "tag": {
+          "type": "string",
+          "pattern": "^(?:[\\w][\\w.-]{0,127})?$"
+        },
+        "pullPolicy": {
+          "type": "string",
+          "enum": [
+            "Always",
+            "Never",
+            "IfNotPresent"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "repository",
+        "tag",
+        "pullPolicy"
+      ]
+    },
+    "imagePullSecrets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ]
+      }
+    },
+    "gpumem": {
+      "type": "object",
+      "properties": {
+        "capacityMiB": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 17592186044415
+        },
+        "resourceName": {
+          "type": "string",
+          "pattern": "^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)+/[A-Za-z0-9](?:[-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "capacityMiB",
+        "resourceName"
+      ]
+    },
+    "nodeSelector": {
+      "type": "object",
+      "properties": {
+        "jetson.nvidia.com/gpumem-group": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9](?:[-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$"
+        },
+        "kubernetes.io/os": {
+          "type": "string",
+          "const": "linux"
+        },
+        "kubernetes.io/arch": {
+          "type": "string",
+          "const": "arm64"
+        }
+      },
+      "additionalProperties": {
+        "type": "string"
+      },
+      "required": [
+        "jetson.nvidia.com/gpumem-group"
+      ]
+    },
+    "tolerations": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "resources": {
+      "type": "object",
+      "properties": {
+        "plugin": {
+          "$ref": "#/definitions/componentResources"
+        },
+        "manager": {
+          "$ref": "#/definitions/componentResources"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "plugin",
+        "manager"
+      ]
+    },
+    "manager": {
+      "type": "object",
+      "properties": {
+        "mpsUID": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967294
+        },
+        "mpsGID": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967294
+        },
+        "mpsMaxServers": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "runtimeClassName": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "mpsUID",
+        "mpsGID",
+        "mpsMaxServers",
+        "runtimeClassName"
+      ]
+    },
+    "paths": {
+      "type": "object",
+      "properties": {
+        "devicePluginDir": {
+          "type": "string",
+          "pattern": "^/[^/\\s]+(?:/[^/\\s]+)*$"
+        },
+        "managerDir": {
+          "type": "string",
+          "pattern": "^/[^/\\s]+(?:/[^/\\s]+)*$"
+        },
+        "hookLibrary": {
+          "type": "string",
+          "pattern": "^/[^/\\s]+(?:/[^/\\s]+)*$"
+        },
+        "stateDir": {
+          "type": "string",
+          "pattern": "^/[^/\\s]+(?:/[^/\\s]+)*$"
+        },
+        "pipeRoot": {
+          "type": "string",
+          "pattern": "^/[^/\\s]+(?:/[^/\\s]+)*$"
+        },
+        "logRoot": {
+          "type": "string",
+          "pattern": "^/[^/\\s]+(?:/[^/\\s]+)*$"
+        },
+        "criSocket": {
+          "type": "string",
+          "pattern": "^/[^/\\s]+(?:/[^/\\s]+)*$"
+        },
+        "podResourcesSocket": {
+          "type": "string",
+          "pattern": "^/[^/\\s]+(?:/[^/\\s]+)*$"
+        },
+        "mpsControl": {
+          "type": "string",
+          "pattern": "^/[^/\\s]+(?:/[^/\\s]+)*$"
+        },
+        "mpsServer": {
+          "type": "string",
+          "pattern": "^/[^/\\s]+(?:/[^/\\s]+)*$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "devicePluginDir",
+        "managerDir",
+        "hookLibrary",
+        "stateDir",
+        "pipeRoot",
+        "logRoot",
+        "criSocket",
+        "podResourcesSocket",
+        "mpsControl",
+        "mpsServer"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "image",
+    "gpumem",
+    "nodeSelector",
+    "manager",
+    "paths"
+  ],
+  "definitions": {
+    "componentResources": {
+      "type": "object",
+      "properties": {
+        "requests": {
+          "$ref": "#/definitions/cpuMemory"
+        },
+        "limits": {
+          "$ref": "#/definitions/cpuMemory"
+        }
+      },
+      "additionalProperties": false
+    },
+    "cpuMemory": {
+      "type": "object",
+      "properties": {
+        "cpu": {
+          "type": [
+            "string",
+            "number"
+          ]
+        },
+        "memory": {
+          "type": [
+            "string",
+            "number"
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}
